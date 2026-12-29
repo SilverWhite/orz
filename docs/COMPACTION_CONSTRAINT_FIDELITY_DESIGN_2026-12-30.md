@@ -96,3 +96,17 @@
 - 依据：[`420 批档`](audits/420_0EB_DISPOSITION_2026-12-30.md)／[`408 批档 §4`](audits/408_HARNESS_CONTEXT_ENGINEERING_SURVEY_2026-12-29.md)（C1／C2）。
 - 代码入口：`orz/crates/orz-loop/src/summary.rs`（`:26`／`:36`／`:56`／`:495`／`:1105`／`:1161`）／`model_face.rs`（`:1769`／`:1828`）／`state.rs`（`:23`／`:33`／`:47`）／`blackboard.rs:747`／`agent_loop.rs`（`:1052`／`:1092`／`:1652`／`:1998`）。
 - 台账：TODO `P1-0eb`；[`422 批档`](audits/422_0EB_S1_DESIGN_2026-12-30.md)。
+
+## §7 S2 落码对照（2026-12-30，423 批）
+
+> 落码批：[`423 批档`](audits/423_0EB_S2_IMPLEMENTATION_2026-12-30.md)；子仓 orz `238a3065`；计数 74 不变；零 bump 零重建零换装。
+
+| 差量 | 状态 | 落点 |
+|---|---|---|
+| D1 槽位与渲染（单源） | **已落码** | `summary.rs`：`CONSTRAINT_SLOT_LABEL`、`render_constraint_slot(&StateSection)`（空态 `NOTES_FACTS_EMPTY`）、`constraint_slot_fidelity`（逐字槽行断言）；`ConstraintSlotDefect::summary()` 与 §D3 逐字同形 |
+| D2 四轨落点 | **已落码** | v0.4 压缩 `compression_marker(..., constraint_slot, ...)`／v0.4 截断 `truncation_marker(..., constraint_slot, ...)`；v0.3 `build_fold_snapshot_marker` 从 `bb.state` 直读→`assemble_marker_text`；v0.2 `SummarySlots.constraints`＋`build_summary_marker`；槽行恒在（空态「（无）」） |
+| D3 压缩后机械断言 | **已落码** | `agent_loop.rs` `record_constraint_fidelity_if_broken`：违反 ⇒ `mechanical_audit_update`（`kind=context_scale`、`key=context_compressed.constraint_fidelity`、`anomaly=constraint_slot_missing`、`summary=constraint_slot_missing expected_items=<n> slot_empty=<bool>`）；不阻断；通过路径零事件；`run_template_compact` 增 `tool_rounds`（dispatch 贯通 `outcome_ref.tool_rounds`） |
+| D4 whitelist 复用 | **未动（按设计）** | `context_manage(mode=compress).whitelist` 原路；未自动灌入 constraints；既有 whitelist 钉全绿 |
+| D5 预算与裁切保护 | **已落码＋钉** | 槽计入 marker；v0.3 裁剪循环只裁 B 明细（槽固定段必留）；`fold_snapshot_constraint_slot_survives_budget_trim` 钉 ≤20K 且槽仍在 |
+
+**验收对照（V1–V7）**：V1 四轨非空＝v0.4 压缩 e2e＋model_face 两钉＋v0.3／v0.2 summary 钉；V2 四轨空态「（无）」＝model_face 两扩钉＋summary 两钉；V3 负探针恰一条＋通过零事件＝`constraint_fidelity_audit_negative_probe_emits_exactly_one_and_pass_path_zero`＋压缩 e2e 零事件断言；V4 state 不损＝v0.3 与 v0.2 e2e 双钉；V5 预算＝`fold_snapshot_constraint_slot_survives_budget_trim`；V6 whitelist 不回归＝既有套件全绿（本批零触碰）；V7 全量读数＝orz-loop 1006/0/4、orz-host 471/0/6、orz-tools 3075/0/6、orz-assurance 311/0＋fmt 净＋clippy 改动行零命中＋下游 check 绿。详见 [`423 批档`](audits/423_0EB_S2_IMPLEMENTATION_2026-12-30.md) §2–§3。
