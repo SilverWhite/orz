@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.scientific-assurance.invalid/schema/slash-command-received-event-payload-v0.2.schema.json",
+  "title": "slash_command_received event payload (Rust track, v0.2)",
+  "description": "0ea S2（411 批，2026-12-29，B2 `/btw` 端到端）：slash 命令收执——用户输入以 `/btw …`／`/checkpoint …` 触发并被宿主/loop 解析时落账（原样 slash 命令；此前 `/btw` 剥前缀后全链无痕——B2 现场「全 .gsa 零 /btw 痕迹」）。无法官族、无 Python 镜像新族（prompt_submitted／supplement_delivered 同姿态，非机制事件）：registry v02 条目＋payload schema＋fixtures 硬门；invariant（command ∈ {btw,checkpoint}、character_count=raw chars）由本 schema 与 orz-loop／orz-host 单元钉承载。idle 路径在 run_started 之后、prompt_submitted 之前（待命时代边界之后）落账；在途（loop-top drain 分流）路径在分流点落账（`/btw` 投递事实随后由 supplement_delivered 承载）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "command",
+    "raw",
+    "character_count"
+  ],
+  "properties": {
+    "command": {
+      "type": "string",
+      "enum": [
+        "btw",
+        "checkpoint"
+      ],
+      "description": "slash 命令名（不含前导斜杠；词法边界按 era::parse_input_intent 单源）。"
+    },
+    "raw": {
+      "type": "string",
+      "minLength": 1,
+      "description": "原样 slash 命令全文（剥前缀之前；含 `/btw` 前缀与参数）。"
+    },
+    "character_count": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "raw 的字符数（Unicode scalar 口径，与 prompt_submitted.character_count 同尺）。"
+    }
+  }
+}

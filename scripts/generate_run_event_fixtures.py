@@ -3237,6 +3237,31 @@ V02_ENVELOPE_IDENTITY_OVERRIDES.update({
     ),
 })
 
+# ── 0ea S2 slash_command_received (411 批, 2026-12-29) ──
+# `/btw …`／`/checkpoint …` 收执（原样 slash 命令）。无法官族、无 Python
+# 镜像新族（prompt_submitted／supplement_delivered 同姿态）。手写 fixture
+# 与生成器同值（0dv/0dw 手写先例；生成器表预存落后三件 era_boundary／
+# model_call_usage／run_preflight，guard 在 410 批之前即已 FAIL，非本批引入）。
+V02_EVENT_TYPES += ["slash_command_received"]
+V02_PAYLOAD_EVENTS += ["slash_command_received"]
+SLUGS_V02.update({
+    "slash_command_received": "slash-command-received",
+})
+
+_SLASH_COMMAND_RECEIPT_RAW = "/btw 补充一下"
+PAYLOAD_GOOD_V02["slash_command_received"] = {
+    "command": "btw",
+    "raw": _SLASH_COMMAND_RECEIPT_RAW,
+    "character_count": len(_SLASH_COMMAND_RECEIPT_RAW),
+}
+
+PAYLOAD_BAD_V02["slash_command_received"] = {
+    # violates exactly one constraint: command must be in {btw, checkpoint}.
+    "command": "help",
+    "raw": "/help",
+    "character_count": 5,
+}
+
 PAYLOAD_GOOD_V02["state_write"] = {
     "outcome": "accepted",
     "fields": ["goal", "next"],

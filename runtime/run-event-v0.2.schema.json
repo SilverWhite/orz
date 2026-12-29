@@ -103,7 +103,8 @@
         "era_boundary",
         "supplement_delivered",
         "model_call_usage",
-        "tool_heartbeat"
+        "tool_heartbeat",
+        "slash_command_received"
       ]
     },
     "run_manifest_sha256": { "$ref": "#/$defs/sha256" },

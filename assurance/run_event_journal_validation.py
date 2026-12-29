@@ -32,13 +32,13 @@ parseability and `schema_version` are NOT checked beyond the envelope schema
 itself plus the chain rules.
 
 Single registry authority (Task D S3 flip, 2026-09-06): the mapping lives in
-`runtime/run-event-payload-registry-v0.1.json` (v01=34 / v02=47; 2026-10-28
-318 P0-1/P1-D7 修复批校准——0df `run_usage_metered` 与 0di
-`supplement_delivered` 入库后 v02=42，旧注 41 系 288 处置批后的陈旧读数;
-2026-10-25 354a T4b `tool_heartbeat`（0dr 心跳，无法官族同
-prompt_submitted 姿态）入库后 v02=43；2026-10-28 0ds M1-S1
-`state_write` 与 M1-S4 `context_pulled` + `checkpoint_created` 入库后
-v02=47); the
+`runtime/run-event-payload-registry-v0.1.json` (v01=34 / v02=51; 2026-12-29
+410+1 批校准——旧注 v02=47 系 2026-10-28 读数，其后 0ds 收尾／0dv／0dw／
+0dx 等批手写 fixtures 未登账，按 registry 实测对齐；0ea S2
+`slash_command_received` 入库后 v02=51；2026-10-25 354a T4b
+`tool_heartbeat`（0dr 心跳，无法官族同 prompt_submitted 姿态）入库后
+v02=43；2026-10-28 0ds M1-S1 `state_write` 与 M1-S4 `context_pulled` +
+`checkpoint_created` 入库后 v02=47); the
 `PAYLOAD_SCHEMA_BY_EVENT_TYPE(_V02)` dicts below are import-time derived
 views consumed by this module, `runtime/tests/test_run_event_conformance.py`
 and `scripts/check_repository.py`. The former export script

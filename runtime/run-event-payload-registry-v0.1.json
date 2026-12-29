@@ -341,6 +341,10 @@
       "tool_heartbeat": {
         "schema": "runtime/tool-heartbeat-event-payload-v0.2.schema.json",
         "slug": "tool-heartbeat"
+      },
+      "slash_command_received": {
+        "schema": "runtime/slash-command-received-event-payload-v0.2.schema.json",
+        "slug": "slash-command-received"
       }
     }
   },
