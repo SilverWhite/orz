@@ -7072,8 +7072,11 @@ fn resolve_wake_creation(
 }
 
 impl AcpServer {
-    /// 观察者主体（返回 future；stdio 多线程走 `tokio::spawn`、codex
-    /// LocalSet 走 `spawn_local`——本 future 不绑定特定 spawn 形态）。
+    /// 观察者主体（返回 future，**必须在 LocalSet 内**经 `spawn_local`
+    /// 起挂——stdio.rs:389 与 codex_app.rs:858 两入口同形）。唤醒 run 的
+    /// 创建走 `spawn_local`（见函数内 0ea S1 注记）：`handle_session_prompt`
+    /// → `build_host` → `PermissionBridge` → manager actor 的 `spawn_local`
+    /// 需要 LocalSet 上下文，`tokio::spawn` 的任务没有。
     pub fn idle_wake_watcher(
         self: &Arc<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -7194,7 +7197,13 @@ impl AcpServer {
                     let books2 = Arc::clone(&books);
                     let prompt = orz_loop::immediate_delivery::IDLE_WAKE_PROMPT.to_string();
                     let sid2 = sid.clone();
-                    tokio::spawn(async move {
+                    // 0ea S1（B3，2026-12-29）：`spawn_local`——唤醒 run 的
+                    // `handle_session_prompt` → `build_host` → PermissionBridge
+                    // → manager `spawn_local` 需要 LocalSet 上下文；旧
+                    // `tokio::spawn` 建出的任务不在 LocalSet 里，`spawn_local`
+                    // 直接 panic（release panic=abort ⇒ 整个 child 崩，
+                    // RUN-892080ab-3 只留 preflight）。
+                    tokio::task::spawn_local(async move {
                         let outcome = match srv.handle_session_prompt(&sid2, &prompt).await {
                             Ok(_) => WakeCreationOutcome::Created,
                             Err(e) => {
@@ -7732,6 +7741,139 @@ mod tests {
         let ids = load_reported_task_ids(&dir);
         assert!(ids.contains("t-alpha") && ids.contains("t-beta"));
         assert_eq!(ids.len(), 2);
+    }
+
+    /// 0ea S1（B3，2026-12-29）：观察者全链 e2e——LocalSet 内 `spawn_local`
+    /// 起观察者，完成的后台任务经去抖窗满后在 LocalSet 上下文里创建唤醒
+    /// run（旧 `tokio::spawn` 的任务不在 LocalSet 内 → `handle_session_prompt`
+    /// 的 `build_host` → PermissionBridge → manager `spawn_local` panic →
+    /// release panic=abort 整个 child 崩，RUN-892080ab-3 只留 preflight）。
+    /// 断言 `result_delivered{boundary:"idle_wake"}`＋run 终态。
+    #[tokio::test]
+    async fn idle_wake_watcher_creates_wake_run_inside_local_set() {
+        use orz_tools::computer::types::TerminalBackend as _;
+        use std::time::Duration;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // 去抖窗取允许的下限 1s（tick 2s ⇒ 第 2 个 tick 窗满开火）。
+                let _env_lock = crate::tests::tests_env_lock().lock().await;
+                let _delivery = crate::tests::EnvVarGuard::new("ORZ_IMMEDIATE_RESULT_DELIVERY");
+                let _wake = crate::tests::EnvVarGuard::new("ORZ_IDLE_WAKE");
+                let _debounce = crate::tests::EnvVarGuard::new("ORZ_IDLE_WAKE_DEBOUNCE_MS");
+                // SAFETY: test-only env mutation; serialized under the shared lock.
+                unsafe {
+                    std::env::set_var("ORZ_IMMEDIATE_RESULT_DELIVERY", "1");
+                    std::env::set_var("ORZ_IDLE_WAKE", "1");
+                    std::env::set_var("ORZ_IDLE_WAKE_DEBOUNCE_MS", "1000");
+                }
+                let base = test_dir();
+                let server = Arc::new(shadow_server());
+                server
+                    .handle_session_new(
+                        "sess-wake-e2e",
+                        Some(base.clone()),
+                        crate::session::TrustPolicy::Skip,
+                    )
+                    .await
+                    .unwrap();
+                let backend = {
+                    let sessions = server
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sessions
+                        .get("sess-wake-e2e")
+                        .expect("session registered")
+                        .terminal_backend
+                        .clone()
+                };
+                // 预置一个已完成的后台任务（不属于任何 run，owner 记本会话）。
+                let request = orz_tools::computer::types::TerminalRunRequest {
+                    command: "echo wake-e2e".to_string(),
+                    working_directory: base.clone(),
+                    env: std::collections::HashMap::new(),
+                    timeout: Duration::from_secs(30),
+                    output_byte_limit: 10_000,
+                    output_file: base.join("wake-e2e-bg.out"),
+                    notification_handle: orz_tools::notification::ToolNotificationHandle::noop(),
+                    tool_call_id: "call-wake-e2e".to_string(),
+                    display_command: None,
+                    auto_background_on_timeout: false,
+                    foreground_block_budget: None,
+                    kind: orz_tools::computer::types::TaskKind::Bash,
+                    owner_session_id: Some("sess-wake-e2e".to_string()),
+                    description: None,
+                };
+                let handle = backend.run_background(request).await.unwrap();
+                let mut completed = false;
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if backend
+                        .get_task(&handle.task_id)
+                        .await
+                        .is_some_and(|t| t.completed)
+                    {
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(completed, "后台任务应已跑完（peek 才有事实可看）");
+                // 与 stdio.rs:389 / codex_app.rs:858 同形：LocalSet 内 spawn_local。
+                let watcher = tokio::task::spawn_local(server.idle_wake_watcher());
+                // 等唤醒 run 落定（tick 2s 开窗 → tick 4s 窗满 → 创建 run）。
+                let mut saw_finish = false;
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Ok(entries) = std::fs::read_dir(base.join(".gsa").join("runs")) {
+                        for entry in entries.flatten() {
+                            let path = entry.path().join("events.jsonl");
+                            if let Ok(content) = std::fs::read_to_string(&path)
+                                && content.contains("\"run_finished\"")
+                            {
+                                saw_finish = true;
+                                break;
+                            }
+                        }
+                    }
+                    if saw_finish {
+                        break;
+                    }
+                }
+                watcher.abort();
+                assert!(
+                    saw_finish,
+                    "观察者必须在 LocalSet 内创建并跑完唤醒 run（旧 tokio::spawn 在此 panic）"
+                );
+
+                let events = run_events(&base);
+                assert!(
+                    events.iter().any(|e| e.event_type == EventType::RunStarted),
+                    "唤醒 run 必须有 run_started"
+                );
+                let delivered: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.event_type == EventType::ResultDelivered)
+                    .collect();
+                assert_eq!(
+                    delivered.len(),
+                    1,
+                    "唤醒 run 开局应恰一条 result_delivered: {delivered:?}"
+                );
+                let payload = &delivered[0].payload;
+                assert_eq!(payload["boundary"], serde_json::json!("idle_wake"));
+                assert_eq!(payload["suppressed"], serde_json::json!(false));
+                assert_eq!(payload["source_id"], serde_json::json!(handle.task_id));
+                let prompt = events
+                    .iter()
+                    .find(|e| e.event_type == EventType::PromptSubmitted)
+                    .expect("prompt_submitted");
+                assert_eq!(
+                    prompt.payload["prompt"],
+                    serde_json::json!(orz_loop::immediate_delivery::IDLE_WAKE_PROMPT)
+                );
+            })
+            .await;
     }
 
     /// `ORZ_TERMINAL_DECLARATION` 测试卫生（permission `YoloEnvGuard` 同式，

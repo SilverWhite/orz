@@ -285,9 +285,19 @@ pub fn terminal_tier_default_timeout_ms(command: &str) -> u64 {
 /// BashParams serde 的 `Option` 一致——0 是显式值、null 是缺省）。
 /// TER T1.4（2026-09-04）：注入的分层值只作 auto-bg deadline 引用，
 /// 不再杀活跃命令。纯函数，供 `call_tool_inner` 执行侧调用。
+///
+/// 0ea S1（B4，2026-12-29）：`is_background: true` 时不注入——后台的
+/// omitted／0 语义是「无上限」（BashParams serde 缺省 None →
+/// `resolve_effective_timeout` → `Duration::MAX`，教学文案同承诺）；此前
+/// 不看 `is_background` 给后台 `.py` 命令注入 600000，会被当「显式正数
+/// 墙钟」600s 杀掉（RUN-892080ab-1 现场）。后台显式正数 timeout 仍原样
+/// 保留（模型显式选择的墙钟）。
 pub fn inject_terminal_default_timeout(args: serde_json::Value) -> serde_json::Value {
     let timeout_present = args.get("timeout").map(|v| !v.is_null()).unwrap_or(false);
     if timeout_present {
+        return args;
+    }
+    if args_is_background(&args) {
         return args;
     }
     let Some(cmd) = args
@@ -300,6 +310,24 @@ pub fn inject_terminal_default_timeout(args: serde_json::Value) -> serde_json::V
     let mut args = args;
     args["timeout"] = serde_json::json!(terminal_tier_default_timeout_ms(&cmd));
     args
+}
+
+/// 0ea S1（B4）：`is_background` 判读——借 `BashToolInput` 同一个 lenient
+/// 反序列化（`true`/`"true"`/`"yes"`/`"1"`/`1` 等形态一致；`null`→false）。
+/// 只用于「是否注入前台默认 timeout」的短路；最终参数仍由工具侧严格
+/// 反序列化裁决。
+fn args_is_background(args: &serde_json::Value) -> bool {
+    #[derive(serde::Deserialize)]
+    struct BackgroundFlag {
+        #[serde(
+            default,
+            deserialize_with = "orz_tools::types::schema::deserialize_lenient_bool"
+        )]
+        is_background: bool,
+    }
+    serde_json::from_value::<BackgroundFlag>(args.clone())
+        .map(|f| f.is_background)
+        .unwrap_or(false)
 }
 
 /// THIN-HARNESS-REDESIGN-V2 §9.7 (2026-08-29 S5-2)：从工具结构化输出映射
@@ -1358,6 +1386,43 @@ mod config_tests {
             "timeout": 0,
         }));
         assert_eq!(zero["timeout"], serde_json::json!(0u64));
+
+        // 0ea S1（B4）：后台省略 timeout 不注入（omitted 保持 None＝无上限）。
+        let bg = inject_terminal_default_timeout(serde_json::json!({
+            "command": "python train.py",
+            "description": "x",
+            "is_background": true,
+        }));
+        assert!(
+            bg.get("timeout").is_none(),
+            "is_background=true 不得注入 600000: {bg}"
+        );
+        // 模型常见的 lenient 布尔形态（字符串 "true"）同判。
+        let bg_str = inject_terminal_default_timeout(serde_json::json!({
+            "command": "python train.py",
+            "is_background": "true",
+        }));
+        assert!(bg_str.get("timeout").is_none(), "{bg_str}");
+        // 显式 false 仍按命令形态注入。
+        let fg = inject_terminal_default_timeout(serde_json::json!({
+            "command": "python train.py",
+            "is_background": false,
+        }));
+        assert_eq!(fg["timeout"], serde_json::json!(600_000u64));
+        // 后台显式正数 timeout 原样保留（模型显式选择的墙钟）。
+        let bg_explicit = inject_terminal_default_timeout(serde_json::json!({
+            "command": "python train.py",
+            "is_background": true,
+            "timeout": 120_000,
+        }));
+        assert_eq!(bg_explicit["timeout"], serde_json::json!(120_000u64));
+        // 后台显式 0（无上限）不被覆盖成缺省注入值。
+        let bg_zero = inject_terminal_default_timeout(serde_json::json!({
+            "command": "python train.py",
+            "is_background": true,
+            "timeout": 0,
+        }));
+        assert_eq!(bg_zero["timeout"], serde_json::json!(0u64));
 
         // 无 command 时保持原样。
         let no_cmd = inject_terminal_default_timeout(serde_json::json!({}));
