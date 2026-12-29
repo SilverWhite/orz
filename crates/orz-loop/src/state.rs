@@ -209,7 +209,7 @@ impl StateSection {
             return Err(StateError::BudgetExceeded {
                 estimated,
                 max: STATE_MAX_TOKENS,
-                breakdown: next.field_token_breakdown(estimated)?,
+                breakdown: next.field_token_breakdown()?,
             });
         }
         *self = next;
@@ -318,16 +318,16 @@ impl StateSection {
     /// 0ea S4（F2，2026-12-30）：拒绝时回显的各字段 token 占用（同一
     /// provider tokenizer）——形如 `goal 12 / now 40 / next 30 / open 88 /
     /// constraints 150 / 表头 11`。单字段按 [`Self::render`] 的对应行计；
-    /// 「表头」= `total` − 各字段行之和（`state v1` 行 + `updated` 行）。
-    pub fn field_token_breakdown(&self, total: u64) -> Result<String, StateError> {
+    /// 「表头」直接对 `state v1` 与 `updated` 两行独立计数（0ea 417 P4-2：
+    /// provider tokenizer 非可加，`total − Σ字段` 可把表头低估为 0）。
+    /// 各项为独立计数，读数不可简单加和为 total。
+    pub fn field_token_breakdown(&self) -> Result<String, StateError> {
         let counter = DeepSeekTokenizer::new();
-        let mut counted: u64 = 0;
         let mut parts: Vec<String> = Vec::new();
         let mut push = |name: &str, line: String| -> Result<(), StateError> {
             let tokens = counter
                 .count_tokens(&line)
                 .map_err(|err| StateError::TokenCount(err.to_string()))?;
-            counted = counted.saturating_add(tokens);
             parts.push(format!("{name} {tokens}"));
             Ok(())
         };
@@ -348,7 +348,13 @@ impl StateSection {
             "constraints",
             format!("constraints: {}", render_items(&self.constraints)),
         )?;
-        parts.push(format!("表头 {}", total.saturating_sub(counted)));
+        push(
+            "表头",
+            format!(
+                "state v1\nupdated: {}",
+                self.updated.as_deref().unwrap_or("none")
+            ),
+        )?;
         Ok(parts.join(" / "))
     }
 }
@@ -499,7 +505,8 @@ impl std::fmt::Display for StateError {
             } => write!(
                 f,
                 "state 超出预算（provider tokenizer 计数 {estimated}/{max} token）；\
-                 各字段占用：{breakdown}。请裁剪 open/constraints 或缩短字段后重写"
+                 各字段占用（单字段独立计数，不可简单加和）：{breakdown}。\
+                 请裁剪 open/constraints 或缩短字段后重写"
             ),
             StateError::TokenCount(detail) => {
                 write!(f, "state 预算计数失败（provider tokenizer）：{detail}")
@@ -689,6 +696,26 @@ mod tests {
         assert!(
             tokens > 50,
             "provider tokenizer must see CJK cost: {tokens}"
+        );
+    }
+
+    /// 0ea 417（P4-2）：表头直接独立计数——不再用 `total − Σ字段` 推算
+    /// （provider tokenizer 非可加，减法可把表头低估为 0）。
+    #[test]
+    fn field_breakdown_counts_header_directly() {
+        let mut state = StateSection::default();
+        state
+            .apply(&update_goal("ok"), "r1@normal t".into())
+            .unwrap();
+        let breakdown = state.field_token_breakdown().unwrap();
+        let header = format!(
+            "state v1\nupdated: {}",
+            state.updated.as_deref().unwrap_or("none")
+        );
+        let header_tokens = DeepSeekTokenizer::new().count_tokens(&header).unwrap();
+        assert!(
+            breakdown.contains(&format!("表头 {header_tokens}")),
+            "表头应为独立计数 {header_tokens}: {breakdown}"
         );
     }
 

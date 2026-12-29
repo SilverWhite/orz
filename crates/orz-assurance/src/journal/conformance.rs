@@ -849,12 +849,26 @@ mod tests {
                 .validate(&serde_json::json!({
                     "outcome": "accepted",
                     "fields": ["goal"],
+                    "state": "goal: x\nupdated: r3@normal 2026-10-27T20:00:00Z",
                     "content_chars": 900,
-                    "estimated_tokens": 201,
-                    "state": "goal: x",
+                    "estimated_tokens": 400,
+                    "updated": "r3@normal 2026-10-27T20:00:00Z",
+                }))
+                .is_ok(),
+            "0ea S4 F2: estimated_tokens == 400 is the accepted design cap"
+        );
+        assert!(
+            validator
+                .validate(&serde_json::json!({
+                    "outcome": "accepted",
+                    "fields": ["goal"],
+                    "state": "goal: x\nupdated: r3@normal 2026-10-27T20:00:00Z",
+                    "content_chars": 900,
+                    "estimated_tokens": 401,
+                    "updated": "r3@normal 2026-10-27T20:00:00Z",
                 }))
                 .is_err(),
-            "estimated_tokens > 200 must be rejected by the payload schema"
+            "estimated_tokens > 400 must be rejected by the payload schema"
         );
         assert!(
             validator

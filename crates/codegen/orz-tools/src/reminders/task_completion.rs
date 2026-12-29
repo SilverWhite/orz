@@ -88,17 +88,23 @@ crate::register_resource!("grok_build", "TaskWakeSuppressed", TaskWakeSuppressed
 /// `FinalizedToolset::finalize_output` 读走（清槽）并落到
 /// `ToolRunResult.completion_reminder_ids`，loop 据此补 `result_delivered`
 /// 交付账（复用 `B1_tool_result`/`direct`，不加枚举位）。
+///
+/// 0ea 417（P3-1 处置，2026-12-30）：槽按**工具调用 id** 键控。并行读批
+/// （`PARALLEL_READ_TOOLS`）会让多个调用并发走 `finalize_output`；共享一槽
+/// 时先收集的 id 可被兄弟调用取走（`result_delivered` 的 `tool_completed`
+/// call_id 归因错位）。键控后各调用只取回自己 surfaced 的 id。
 #[derive(Clone, Debug, Default)]
-pub struct LastReminderTaskIds(pub Arc<std::sync::Mutex<Vec<String>>>);
+pub struct LastReminderTaskIds(pub Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>);
 impl LastReminderTaskIds {
-    pub fn extend(&self, ids: impl IntoIterator<Item = String>) {
+    /// 把 `call_id` 这次调用 surfaced 的完成 id 记入其专属槽。
+    pub fn extend_for(&self, call_id: &str, ids: impl IntoIterator<Item = String>) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        slot.extend(ids);
+        slot.entry(call_id.to_owned()).or_default().extend(ids);
     }
-    /// 取走并清空（一次性槽）。
-    pub fn take(&self) -> Vec<String> {
+    /// 取走并清空指定调用的槽（无则空）。
+    pub fn take_for(&self, call_id: &str) -> Vec<String> {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *slot)
+        slot.remove(call_id).unwrap_or_default()
     }
 }
 crate::register_resource!("grok_build", "LastReminderTaskIds", LastReminderTaskIds);
@@ -654,12 +660,15 @@ pub fn consumed_completion_ids(output: &ToolOutput) -> Vec<&str> {
 /// Returns plain strings; the tool pipeline wraps
 /// each one in `<system-reminder>` tags automatically.
 pub struct TaskCompletionReminder;
-#[async_trait::async_trait]
-impl Reminder for TaskCompletionReminder {
-    async fn collect_reminders(
+impl TaskCompletionReminder {
+    /// Shared body: `call_id = Some(...)` keys surfaced ids into
+    /// `LastReminderTaskIds` for this call; `None` is the direct
+    /// `collect_reminders` compatibility path (no delivery receipt context).
+    async fn collect_reminders_inner(
         &self,
         resources: SharedResources,
         tool_output: &ToolOutput,
+        call_id: Option<&str>,
     ) -> Vec<String> {
         let consumed_ids: Vec<String> = consumed_completion_ids(tool_output)
             .into_iter()
@@ -757,9 +766,9 @@ impl Reminder for TaskCompletionReminder {
                     }
                 }
             }
-            if !surfaced_ids.is_empty() {
+            if let Some(call_id) = call_id.filter(|_| !surfaced_ids.is_empty()) {
                 res.get_or_default::<LastReminderTaskIds>()
-                    .extend(surfaced_ids);
+                    .extend_for(call_id, surfaced_ids);
             }
             if let ToolOutput::BackgroundTaskStarted(bg) = tool_output {
                 let running: Vec<&TaskSnapshot> = tasks
@@ -806,6 +815,27 @@ impl Reminder for TaskCompletionReminder {
             }
         }
         reminders
+    }
+}
+#[async_trait::async_trait]
+impl Reminder for TaskCompletionReminder {
+    async fn collect_reminders(
+        &self,
+        resources: SharedResources,
+        tool_output: &ToolOutput,
+    ) -> Vec<String> {
+        self.collect_reminders_inner(resources, tool_output, None)
+            .await
+    }
+
+    async fn collect_reminders_for_call(
+        &self,
+        resources: SharedResources,
+        tool_output: &ToolOutput,
+        tool_call_id: &str,
+    ) -> Vec<String> {
+        self.collect_reminders_inner(resources, tool_output, Some(tool_call_id))
+            .await
     }
 }
 #[cfg(test)]
@@ -1519,39 +1549,72 @@ mod tests {
         assert!(second.is_empty(), "should not repeat");
     }
     /// 0ea S5-2（D1，2026-12-30）：reminder 命中并**实际 surfaced** 的
-    /// 后台任务 id 写入一次性槽 `LastReminderTaskIds`（`finalize_output`
-    /// 读走并落 `ToolRunResult.completion_reminder_ids`）；取走即空；
-    /// 第二次 collect 无提醒也不写新 id（同一 `ReportedTaskCompletions`
-    /// 账本去重）。
+    /// 后台任务 id 写入 call-keyed 一次性槽 `LastReminderTaskIds`
+    /// （`finalize_output` 读走并落 `ToolRunResult.completion_reminder_ids`）；
+    /// 取走即空；第二次 collect 无提醒也不写新 id（同一
+    /// `ReportedTaskCompletions` 账本去重）。
     #[tokio::test]
     async fn reminder_hits_fill_one_shot_task_id_slot() {
         let shared = shared_with(vec![make_completed("t1"), make_completed("t2")]);
         let reminder = TaskCompletionReminder;
         let output = ToolOutput::Dynamic(serde_json::Value::Null.into());
-        let first = reminder.collect_reminders(shared.clone(), &output).await;
+        let first = reminder
+            .collect_reminders_for_call(shared.clone(), &output, "call-test")
+            .await;
         assert_eq!(first.len(), 2);
         let ids = {
             let mut res = shared.lock().await;
-            res.get_or_default::<LastReminderTaskIds>().take()
+            res.get_or_default::<LastReminderTaskIds>()
+                .take_for("call-test")
         };
         assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
         {
             let mut res = shared.lock().await;
             assert!(
                 res.get_or_default::<LastReminderTaskIds>()
-                    .take()
+                    .take_for("call-test")
                     .is_empty(),
                 "一次性槽取走即空"
             );
         }
-        let second = reminder.collect_reminders(shared.clone(), &output).await;
+        let second = reminder
+            .collect_reminders_for_call(shared.clone(), &output, "call-test")
+            .await;
         assert!(second.is_empty());
         let mut res = shared.lock().await;
         assert!(
             res.get_or_default::<LastReminderTaskIds>()
-                .take()
+                .take_for("call-test")
                 .is_empty(),
             "账本去重后不得再次入槽"
+        );
+    }
+    /// 0ea 417（P3-1 处置）：槽按工具调用 id 键控——并行读批并发
+    /// `finalize_output` 时，兄弟调用（call-b）不得取走 call-a surfaced 的
+    /// 完成 id；call-a 仍取回自己的 id（归因不再错位）。
+    #[tokio::test]
+    async fn reminder_task_ids_are_keyed_by_call_id() {
+        let shared = shared_with(vec![make_completed("t1")]);
+        let reminder = TaskCompletionReminder;
+        let output = ToolOutput::Dynamic(serde_json::Value::Null.into());
+        let first = reminder
+            .collect_reminders_for_call(shared.clone(), &output, "call-a")
+            .await;
+        assert_eq!(first.len(), 1);
+        let second = reminder
+            .collect_reminders_for_call(shared.clone(), &output, "call-b")
+            .await;
+        assert!(second.is_empty(), "同一任务只由先到的 call-a surfaced");
+        let mut res = shared.lock().await;
+        let slot = res.get_or_default::<LastReminderTaskIds>();
+        assert!(
+            slot.take_for("call-b").is_empty(),
+            "兄弟调用不得取走 call-a 的交付 id"
+        );
+        assert_eq!(
+            slot.take_for("call-a"),
+            vec!["t1".to_string()],
+            "call-a 必须取回自己的 id"
         );
     }
     /// 0ea S5-2（D1，2026-12-30）：`surface_reminders=false` 的压制臂
@@ -1563,14 +1626,14 @@ mod tests {
         let output = ToolOutput::Dynamic(serde_json::Value::Null.into());
         assert!(
             reminder
-                .collect_reminders(shared.clone(), &output)
+                .collect_reminders_for_call(shared.clone(), &output, "call-test")
                 .await
                 .is_empty()
         );
         let mut res = shared.lock().await;
         assert!(
             res.get_or_default::<LastReminderTaskIds>()
-                .take()
+                .take_for("call-test")
                 .is_empty(),
             "压制臂不得写 id 槽"
         );

@@ -136,4 +136,16 @@ pub trait Reminder {
     ) -> Vec<String> {
         vec![]
     }
+    /// 0ea 417（P3-1 处置，2026-12-30）：call-scoped collection——把模型
+    /// 工具调用 id 传给 reminder，使需要登记交付回执的 reminder 能按调用
+    /// 键控侧状态（并行读批的并发 `finalize_output` 不再共享一次槽）。
+    /// 默认委托 [`Self::collect_reminders`]；不需要调用 id 的 reminder 零改动。
+    async fn collect_reminders_for_call(
+        &self,
+        resources: SharedResources,
+        tool_output: &ToolOutput,
+        _tool_call_id: &str,
+    ) -> Vec<String> {
+        self.collect_reminders(resources, tool_output).await
+    }
 }

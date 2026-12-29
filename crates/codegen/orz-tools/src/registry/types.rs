@@ -1789,7 +1789,12 @@ impl FinalizedToolset {
                     }
                     xai_tool_runtime::ToolStreamItem::Terminal(Ok(typed)) => {
                         let run_result = this
-                            .finalize_output(typed.value, &output_converter, effective_tool_name)
+                            .finalize_output(
+                                typed.value,
+                                &output_converter,
+                                effective_tool_name,
+                                &tool_call_id,
+                            )
                             .await;
                         yield xai_tool_runtime::ToolStreamItem::Terminal(run_result);
                         return;
@@ -1898,6 +1903,7 @@ impl FinalizedToolset {
         value: serde_json::Value,
         output_converter: &OutputConverter,
         effective_tool_name: Option<String>,
+        tool_call_id: &str,
     ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
         let output = (output_converter)(value)
             .map_err(|e| xai_tool_runtime::ToolError::custom("output_decoding", e.to_string()))?;
@@ -1914,7 +1920,7 @@ impl FinalizedToolset {
             let mut r = Vec::new();
             for reminder in &self.reminders {
                 let extra = reminder
-                    .collect_reminders(self.resources.clone(), &output)
+                    .collect_reminders_for_call(self.resources.clone(), &output, tool_call_id)
                     .await;
                 r.extend(extra);
             }
@@ -1930,11 +1936,13 @@ impl FinalizedToolset {
         );
         // 0ea S5-2（D1，2026-12-30）：读走 reminder 通道的完成 id 一次性槽
         // （清槽）并随 `ToolRunResult` 透传给 loop 落 `result_delivered`。
+        // 0ea 417（P3-1）：槽按 `tool_call_id` 键控——并行读批各调用只取回
+        // 自己 surfaced 的 id，避免兄弟调用归因错位。
         let completion_reminder_ids = {
             let mut res = self.resources.lock().await;
             let ids = res
                 .get_mut::<crate::reminders::task_completion::LastReminderTaskIds>()
-                .map(|slot| slot.take())
+                .map(|slot| slot.take_for(tool_call_id))
                 .unwrap_or_default();
             self.resources_persistence.save(&res);
             ids
