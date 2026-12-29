@@ -1928,16 +1928,24 @@ impl FinalizedToolset {
             reminders,
             self.system_reminder_tag,
         );
-        {
-            let res = self.resources.lock().await;
+        // 0ea S5-2（D1，2026-12-30）：读走 reminder 通道的完成 id 一次性槽
+        // （清槽）并随 `ToolRunResult` 透传给 loop 落 `result_delivered`。
+        let completion_reminder_ids = {
+            let mut res = self.resources.lock().await;
+            let ids = res
+                .get_mut::<crate::reminders::task_completion::LastReminderTaskIds>()
+                .map(|slot| slot.take())
+                .unwrap_or_default();
             self.resources_persistence.save(&res);
-        }
+            ids
+        };
         let output_encoding = output.output_encoding().map(str::to_owned);
         Ok(ToolRunResult {
             output,
             prompt_text,
             effective_tool_name,
             output_encoding,
+            completion_reminder_ids,
         })
     }
     /// Reverse-remap client-facing param names to canonical names.
@@ -3763,6 +3771,120 @@ mod tests {
             result.prompt_text
         );
         assert!(result.effective_tool_name.is_none());
+    }
+    /// 0ea S5-2（D1，2026-12-30）：`finalize_output` 读走 `LastReminderTaskIds`
+    /// 一次性槽（清槽）→ `ToolRunResult.completion_reminder_ids`；
+    /// `prompt_text` 同时含完成事实 reminder（同一 surfaced 集合），且同一
+    /// 任务只送达一次（账本去重后第二次调用不再有 id）。
+    #[tokio::test]
+    async fn finalize_output_drains_reminder_task_ids_slot() {
+        struct DoneTaskTerminal;
+        #[async_trait::async_trait]
+        impl crate::computer::types::TerminalBackend for DoneTaskTerminal {
+            async fn run(
+                &self,
+                _: crate::computer::types::TerminalRunRequest,
+            ) -> Result<
+                crate::computer::types::TerminalRunResult,
+                crate::computer::types::ComputerError,
+            > {
+                unimplemented!()
+            }
+            async fn run_background(
+                &self,
+                _: crate::computer::types::TerminalRunRequest,
+            ) -> Result<
+                crate::computer::types::BackgroundHandle,
+                crate::computer::types::ComputerError,
+            > {
+                unimplemented!()
+            }
+            async fn get_task(&self, _: &str) -> Option<crate::types::TaskSnapshot> {
+                None
+            }
+            async fn kill_task(&self, _: &str) -> crate::computer::types::KillOutcome {
+                crate::computer::types::KillOutcome::NotFound
+            }
+            async fn wait_for_completion(
+                &self,
+                _: &str,
+                _: Option<std::time::Duration>,
+            ) -> Option<crate::types::TaskSnapshot> {
+                None
+            }
+            async fn list_tasks(&self) -> Vec<crate::types::TaskSnapshot> {
+                vec![crate::types::TaskSnapshot {
+                    task_id: "bg-done-1".into(),
+                    command: "echo done".into(),
+                    display_command: None,
+                    cwd: String::new(),
+                    start_time: std::time::SystemTime::now(),
+                    end_time: Some(std::time::SystemTime::now()),
+                    output: String::new(),
+                    output_file: std::path::PathBuf::new(),
+                    truncated: false,
+                    exit_code: Some(0),
+                    signal: None,
+                    completed: true,
+                    kind: Default::default(),
+                    block_waited: false,
+                    explicitly_killed: false,
+                    owner_session_id: None,
+                    description: None,
+                    is_backgrounded: false,
+                    new_output_bytes: None,
+                    total_output_bytes: None,
+                }]
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let builder = ToolRegistryBuilder::new();
+        let config = ToolServerConfig {
+            tools: vec![ToolConfig::for_tool::<grok_build::ReadFileTool>()],
+            behavior_preset: None,
+        };
+        let ctx = test_session_context(&tmp);
+        let toolset = Arc::new(builder.finalize(config, ctx).unwrap());
+        {
+            let mut res = toolset.resources.lock().await;
+            res.insert(crate::types::resources::Terminal(Arc::new(
+                DoneTaskTerminal,
+            )));
+            res.register_state::<crate::reminders::task_completion::ReportedTaskCompletions>();
+        }
+        toolset
+            .register_tool(
+                "stub".to_string(),
+                NonStreamingStub,
+                Some(serde_json::json!({"type": "object", "properties": {}})),
+            )
+            .unwrap();
+
+        let first = toolset
+            .call("stub", serde_json::json!({}), "call-d1", None)
+            .await
+            .expect("call should succeed");
+        assert_eq!(
+            first.completion_reminder_ids,
+            vec!["bg-done-1".to_string()],
+            "finalize_output 必须读到 reminder 命中 id 并清槽"
+        );
+        assert!(
+            first.prompt_text.contains("bg-done-1"),
+            "prompt_text 必须含完成事实 reminder: {}",
+            first.prompt_text
+        );
+        // 一次性槽清空 + 账本去重：第二次调用无 reminder id。
+        let second = toolset
+            .call("stub", serde_json::json!({}), "call-d1-2", None)
+            .await
+            .expect("second call should succeed");
+        assert!(
+            second.completion_reminder_ids.is_empty(),
+            "同一任务只送达一次: {:?}",
+            second.completion_reminder_ids
+        );
     }
     /// `call_streaming` forwards the inner `Progress` item(s) in order and then
     /// yields exactly one `Terminal` whose `ToolRunResult` still carries

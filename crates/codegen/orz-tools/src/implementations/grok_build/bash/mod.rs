@@ -2649,13 +2649,14 @@ impl xai_tool_runtime::Tool for BashTool {
                         .unwrap_or_default();
                     Some(format!(
                         "[Command still running after {elapsed:.0}s]\n\
+                         Task: {task_id}\n\
                          {pid_line}\
                          Partial output ({shown} of {total}):\n\n\
                          ```\n{}\n```\n\n\
                          Full output is being written to: {}\n\n\
                          The command keeps running by default; its final result \
                          (exit code or stop reason) will be reported with a later tool \
-                         result.{} To interrupt it now, terminate the process \
+                         result. {retrieval_hint}{} To interrupt it now, terminate the process \
                          (e.g. `taskkill /PID {pid_placeholder} /F` on Windows or \
                          `kill -9 {pid_placeholder}` on Unix).",
                         result.combined_output,
@@ -2669,6 +2670,7 @@ impl xai_tool_runtime::Tool for BashTool {
                             .pid
                             .map(|p| p.to_string())
                             .unwrap_or_else(|| "?".into()),
+                        task_id = tool_call_id.as_str(),
                     ))
                 } else {
                     None
@@ -3791,8 +3793,24 @@ mod tests {
 
         match result {
             BashToolOutput::Background(bg) => {
-                let report = bg.pre_formatted.expect("mid-run report");
+                let report = bg.pre_formatted.clone().expect("mid-run report");
                 assert!(report.contains("still running after"), "{report}");
+                // 0ea S5-2（D2，2026-12-30）：auto-bg 中间状态补 task id 行＋
+                // 同源取件提示（与 is_background 起始面同辞同源）。
+                assert!(
+                    report.contains(&format!("]\nTask: {}\n", bg.task_id)),
+                    "中间状态头后须有 Task: <task_id> 行: {report}"
+                );
+                assert!(bg.retrieval_hint.contains("get_task_output"), "{report}");
+                assert!(
+                    bg.retrieval_hint
+                        .contains(&format!("task_ids=[\"{}\"]", bg.task_id)),
+                    "{report}"
+                );
+                assert!(
+                    report.contains(&bg.retrieval_hint),
+                    "中间状态须带同源取件提示: {report}"
+                );
                 assert!(report.contains("PID: 1234"), "{report}");
                 assert!(report.contains("Partial output"), "{report}");
                 assert!(
@@ -3801,6 +3819,15 @@ mod tests {
                 );
                 assert!(report.contains("kill -9 1234"), "{report}");
                 assert!(report.contains("No timeout was set"), "{report}");
+                // `to_prompt_format` 的 pre_formatted 分支：hint 已含不重复。
+                let prompt =
+                    crate::types::output::ToolOutput::from(BashToolOutput::Background(bg.clone()))
+                        .to_prompt_format();
+                assert_eq!(
+                    prompt.matches(&bg.retrieval_hint).count(),
+                    1,
+                    "auto-bg 取件提示只出现一次: {prompt}"
+                );
                 assert_eq!(bg.pid, Some(1234));
                 assert_eq!(bg.total_bytes, Some(4096));
                 assert_eq!(bg.status, "running");

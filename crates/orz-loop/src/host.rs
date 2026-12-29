@@ -164,6 +164,12 @@ pub struct ToolResult {
     /// `tool_running` journal event are built from these structured facts
     /// (never text parsing). `None` for every other call.
     pub mid_run: Option<ToolMidRunStatus>,
+    /// 0ea S5-2（D1，2026-12-30）：本次工具结果里经 inline
+    /// `<system-reminder>` 通道（M1）实际送达的后台任务完成 id
+    /// （host 从 `ToolRunResult.completion_reminder_ids` 透传）。loop 在
+    /// `tool_completed` 之后对每个 id 落 `result_delivered` 交付账；
+    /// 空 = 本调用无 reminder 送达（绝大多数调用）。
+    pub completion_reminder_ids: Vec<String>,
 }
 
 /// 0t (2026-09-09, ADR-0010 §14.65): 浏览器启动/探活尝试事实。

@@ -1740,6 +1740,9 @@ impl OrzHost {
             // ride the structured seam into the loop (candidate pool for
             // the mechanical prefilter); every other tool is `None`.
             structured: crate::tools::structured_from_output(&result.output),
+            // 0ea S5-2（D1，2026-12-30）：reminder 通道（M1）送达的完成
+            // id 透传给 loop（loop 据此补 `result_delivered` 交付账）。
+            completion_reminder_ids: result.completion_reminder_ids,
             ..Default::default()
         };
         // 0p S2 两段门 / W2 D-3（2026-09-07，ADR-0010 §14.61 设计 B/C）：
@@ -4058,6 +4061,15 @@ mod tests {
             host.poll_hint_for_result(&with_status("task-2", "running"))
                 .is_none()
         );
+        // 0ea S5-2（V6，2026-12-30）：连续 N 次轮询快照——提示不再出现，
+        // 也没有任何拒绝/限速面（该面恒「无提示 = 放行」）。
+        for i in 0..5 {
+            assert!(
+                host.poll_hint_for_result(&with_status(&format!("task-{i}"), "running"))
+                    .is_none(),
+                "第 {i} 次轮询不得再挂提示，也不得拒绝"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

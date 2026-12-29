@@ -589,6 +589,23 @@ pub fn delivered_fact_payload(delivery: &Delivery, boundary: &str) -> Value {
     })
 }
 
+/// 0ea S5-2（D1，2026-12-30）：inline `<system-reminder>` 通道（M1）的
+/// `result_delivered` 交付账——完成事实在本工具结果里即刻送达模型
+/// （`latency_ms = 0`），与 [`delivered_fact_payload`] 同构：
+/// `boundary="B1_tool_result"`／`delivery_mode="direct"`／
+/// `delivery_class="I1_immediate_material"`／`suppressed=false`／
+/// `dedupe_key="background_task:<id>"`（与 B1/B2/idle_wake 同一去重键）。
+/// 复用既有枚举位，不加新值。
+pub fn reminder_delivered_payload(task_id: &str) -> Value {
+    let fact = PendingFact::background_task(task_id, String::new(), 0, 0);
+    let delivery = Delivery {
+        fact,
+        mode: MODE_DIRECT,
+        latency_ms: 0,
+    };
+    delivered_fact_payload(&delivery, BOUNDARY_B1)
+}
+
 /// M3 中途回报（长工具边界）：检索调用仍在途的机械读数——`stage:"progress"`，
 /// 只带已等待 ms（`deadline_ms` 由 [`progress_payload`] 同源补），
 /// 让「到点前零事件」路径不存在。`tick` 区分同一 call 的多次读数。
@@ -887,6 +904,24 @@ mod tests {
             "text",
             "投递文本由来源侧单一源格式化，loop 只做拼接"
         );
+    }
+
+    /// 0ea S5-2（D1，2026-12-30）：reminder 通道 `result_delivered` 与
+    /// `delivered_fact_payload` 同构（复用 B1_tool_result/direct，不加
+    /// 枚举位）；`dedupe_key` 与 B1/B2/idle_wake 同键（background_task:<id>）。
+    #[test]
+    fn reminder_delivered_payload_matches_delivery_contract() {
+        let p = reminder_delivered_payload("task-rem-1");
+        assert_eq!(p["result_source"], SOURCE_BACKGROUND_TASK);
+        assert_eq!(p["source_id"], "task-rem-1");
+        assert_eq!(p["boundary"], BOUNDARY_B1);
+        assert_eq!(p["delivery_mode"], MODE_DIRECT);
+        assert_eq!(p["delivery_class"], CLASS_I1);
+        assert_eq!(p["suppressed"], false);
+        assert!(p.get("suppressed_reason").is_none());
+        assert_eq!(p["latency_ms"], 0);
+        assert_eq!(p["dedupe_key"], "background_task:task-rem-1");
+        assert!(p["delivered_at"].is_string());
     }
 
     /// M3：中途读数用 stage=progress + 逐次唯一去重键（不猜稳定码）。

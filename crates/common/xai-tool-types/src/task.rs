@@ -1039,7 +1039,8 @@ pub fn build_task_output_description(naming: &TaskOutputToolNaming) -> String {
          Usage notes:\n\
          - Pass {task_ids_param} with one or more ids from {sources}{monitor_note}; for a single task use a one-element array. Multiple ids with a positive {timeout_ms_param} wait until all complete\n\
          - Omit {timeout_ms_param} or pass 0 for a non-blocking status snapshot; set a positive {timeout_ms_param} to wait up to that many milliseconds, capped at ~10 min\n\
-         - Returns current output, status, and exit code if completed{read_note}"
+         - Returns current output, status, and exit code if completed{read_note}\n\
+         - Completion is announced automatically (later tool result or idle wake); polling is optional."
     )
 }
 
@@ -1585,7 +1586,8 @@ mod tests {
              - Pass task_ids with one or more ids from background=true commands or subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
              - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait up to that many milliseconds, capped at ~10 min\n\
              - Returns current output, status, and exit code if completed\n\
-             - If output is large, use read_file on the output_file path"
+             - If output is large, use read_file on the output_file path\n\
+             - Completion is announced automatically (later tool result or idle wake); polling is optional."
         );
     }
 
@@ -1607,7 +1609,8 @@ mod tests {
              - Pass task_ids with one or more ids from run_in_background=true subagents; for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
              - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait up to that many milliseconds, capped at ~10 min\n\
              - Returns current output, status, and exit code if completed\n\
-             - If output is large, use read_file on the output_file path"
+             - If output is large, use read_file on the output_file path\n\
+             - Completion is announced automatically (later tool result or idle wake); polling is optional."
         );
     }
 

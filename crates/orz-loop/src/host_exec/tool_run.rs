@@ -5528,6 +5528,21 @@ impl AgentLoopController {
                 writer
                     .record(EventType::ToolCompleted, completed_payload)
                     .await?;
+                // 0ea S5-2（D1，2026-12-30）：inline reminder 通道（M1）已随
+                // 本工具结果把完成事实送达模型 —— 补 `result_delivered` 交付账
+                // （与 delivered_fact_payload 同构；复用 B1_tool_result/direct，
+                // 不加枚举位）。账本 `ReportedTaskCompletions` 已 mark_reported
+                // ⇒ B1/B2/idle_wake 不再重投同一 id。
+                if crate::immediate_delivery::switch_enabled() {
+                    for task_id in &res.completion_reminder_ids {
+                        writer
+                            .record(
+                                EventType::ResultDelivered,
+                                crate::immediate_delivery::reminder_delivered_payload(task_id),
+                            )
+                            .await?;
+                    }
+                }
                 // TER 全面审查 P1-1 (2026-09-04)：每个工具执行边界在本调用
                 // 完成事件之后 drain 一次 idle-kill 生命周期事件——相对原
                 // auto-bg 调用的 running:true 完成事件恒为后续（链规则），
@@ -5615,6 +5630,9 @@ impl AgentLoopController {
                         // 中间回报结构化透传给 console 适配层（仍在运行 ≠
                         // 失败，不触发失败诊断）。
                         mid_run: res.mid_run.clone(),
+                        // 0ea S5-2（D1，2026-12-30）：reminder 通道送达的
+                        // 完成 id 集合（`result_delivered` 已在上方落账）。
+                        completion_reminder_ids: res.completion_reminder_ids.clone(),
                     },
                     true,
                 )
@@ -9153,5 +9171,145 @@ mod tests {
         unsafe { std::env::set_var("ORZ_TOOL_HEARTBEAT_SECS", "junk") };
         assert_eq!(tool_heartbeat_tick_ms(), 20_000, "非法值回退缺省");
         unsafe { std::env::remove_var("ORZ_TOOL_HEARTBEAT_SECS") };
+    }
+
+    /// 0ea S5-2（D1，2026-12-30）：reminder 通道（M1）送达的完成事实补
+    /// `result_delivered` 交付账——host 透传 `completion_reminder_ids`，
+    /// loop 在 `tool_completed` 之后逐 id 落账；payload 与
+    /// `delivered_fact_payload` 同构（B1_tool_result/direct，不加枚举位）；
+    /// 契约法官 `verify_result_delivered_accounting` 零违规。
+    #[tokio::test]
+    async fn completion_reminder_ids_land_result_delivered_after_tool_completed() {
+        struct ReminderHost {
+            journal: JournalRecorder,
+            ids: Vec<String>,
+        }
+        #[async_trait]
+        impl LoopHost for ReminderHost {
+            fn journal(&self) -> &JournalRecorder {
+                &self.journal
+            }
+            fn tools_registry(&self) -> &dyn ToolRegistry {
+                &EmptyRegistry
+            }
+            fn session_cwd(&self) -> std::path::PathBuf {
+                self.journal.journal_dir().to_path_buf()
+            }
+            async fn request_permission(
+                &self,
+                _risk: RiskClass,
+                _tool: &str,
+                _args: &serde_json::Value,
+            ) -> Result<PermitDecision, PermitError> {
+                Ok(PermitDecision::AllowOnce)
+            }
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _args: serde_json::Value,
+                _call_id: &str,
+            ) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult {
+                    output: "ok".to_string(),
+                    exit_code: Some(0),
+                    completion_reminder_ids: self.ids.clone(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = test_dir();
+        let host = ReminderHost {
+            journal: JournalRecorder::new(dir.clone()),
+            ids: vec!["bg-rem-1".to_string(), "bg-rem-2".to_string()],
+        };
+        let controller = AgentLoopController::with_gateway(Arc::new(FakeProvider::new(Vec::new())));
+        let tc = ToolCall {
+            name: "run_terminal_cmd".to_string(),
+            arguments: serde_json::json!({ "command": "echo hi" }),
+            call_id: "call-rem-1".to_string(),
+        };
+        let mut messages: Vec<Message> = Vec::new();
+        let mut writer = EventWriter::new(
+            Some(host.journal()),
+            orz_assurance::EventTrack::V02,
+            "RUN-REM",
+            "",
+            0,
+            None,
+            None,
+        );
+        controller
+            .run_host_tool(
+                &host,
+                &mut writer,
+                &tc,
+                "",
+                orz_assurance::gates::ipg::WorkspaceTrust::ObservedTrusted,
+                &mut messages,
+                0,
+                None,
+                None,
+                None,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let events = events(&dir);
+        let completed = events
+            .iter()
+            .position(|e| e.event_type == EventType::ToolCompleted)
+            .expect("tool_completed");
+        let delivered: Vec<&RunEvent> = events
+            .iter()
+            .filter(|e| e.event_type == EventType::ResultDelivered)
+            .collect();
+        assert_eq!(delivered.len(), 2, "恰两条交付账: {delivered:?}");
+        let first_delivered = events
+            .iter()
+            .position(|e| e.event_type == EventType::ResultDelivered)
+            .expect("result_delivered");
+        assert!(
+            completed < first_delivered,
+            "tool_completed 先于 result_delivered"
+        );
+
+        let p0 = &delivered[0].payload;
+        assert_eq!(p0["result_source"], "background_task");
+        assert_eq!(p0["source_id"], "bg-rem-1");
+        assert_eq!(p0["boundary"], "B1_tool_result");
+        assert_eq!(p0["delivery_mode"], "direct");
+        assert_eq!(p0["delivery_class"], "I1_immediate_material");
+        assert_eq!(p0["suppressed"], false);
+        assert!(p0.get("suppressed_reason").is_none());
+        assert_eq!(p0["latency_ms"], 0);
+        assert_eq!(p0["dedupe_key"], "background_task:bg-rem-1");
+        assert!(p0["delivered_at"].is_string());
+        let p1 = &delivered[1].payload;
+        assert_eq!(p1["source_id"], "bg-rem-2");
+        assert_eq!(p1["dedupe_key"], "background_task:bg-rem-2");
+
+        // 契约法官：同一 dedupe_key 至多一条 suppressed=false、suppressed
+        // 形态必须带 suppressed_reason —— 本批两件零违规。
+        let v02_events: Vec<serde_json::Value> = delivered
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "event_type": "result_delivered",
+                    "payload_schema": "run-event-v0.2.schema.json",
+                    "payload": e.payload,
+                })
+            })
+            .collect();
+        assert!(
+            orz_assurance::journal::immediate_feedback::verify_result_delivered_accounting(
+                &v02_events
+            )
+            .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

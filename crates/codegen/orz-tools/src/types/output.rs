@@ -149,6 +149,13 @@ pub struct ToolRunResult {
     /// forwards it to the run-journal `tool_completed.output_encoding`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_encoding: Option<String>,
+    /// 0ea S5-2（D1，2026-12-30）：本次工具结果里经 inline
+    /// `<system-reminder>` 通道（M1）**实际送达**的后台任务完成 id
+    /// （`TaskCompletionReminder` 命中并 surfaced 的 id；压制臂不记）。
+    /// loop 对每个 id 补一条 `result_delivered` 交付账（复用
+    /// `B1_tool_result`/`direct`，不加枚举位）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_reminder_ids: Vec<String>,
 }
 impl ToolRunResult {
     /// Like [`TypedToolOutput::from_value`], but reattaches `chat_completion_output` from `output`.
@@ -625,8 +632,9 @@ pub struct BackgroundTaskStarted {
     #[serde(default)]
     pub retrieval_hint: String,
     /// Optional pre-formatted prompt body. When set, `to_prompt_format`
-    /// uses this string verbatim instead of the default
-    /// `<task-id>...</task-id>` XML envelope. Used by namespace-specific
+    /// uses this string instead of the default `<task-id>...</task-id>` XML
+    /// envelope; 0ea S5-2（D2，2026-12-30）起若正文未含 `retrieval_hint`
+    /// 则在尾部补一行（已含不重复）。Used by namespace-specific
     /// adapters that need to emit a different model-visible shape
     /// without disturbing the structured fields above (which other
     /// consumers still parse).
@@ -1069,7 +1077,15 @@ impl ToolOutput {
             },
             ToolOutput::BackgroundTaskStarted(bg) => {
                 if let Some(body) = bg.pre_formatted.as_deref() {
-                    body.to_string()
+                    // 0ea S5-2（D2，2026-12-30）：`pre_formatted` 分支也须带
+                    // 取件提示——旧实现直接返回 body、盖掉了 `retrieval_hint`
+                    // （auto-bg 中间状态因此丢 task id 与取件提示）。已含 hint
+                    // 则不重复（以「hint 已在 pre_formatted 内」为单源判据）。
+                    if bg.retrieval_hint.is_empty() || body.contains(&bg.retrieval_hint) {
+                        body.to_string()
+                    } else {
+                        format!("{}\n{}", body.trim_end_matches('\n'), bg.retrieval_hint)
+                    }
                 } else {
                     format!(
                         "<task-id>{}</task-id>\n\
@@ -3178,6 +3194,7 @@ mod tests {
             prompt_text: "prompt".into(),
             effective_tool_name: None,
             output_encoding: None,
+            completion_reminder_ids: Vec::new(),
             output,
         }
     }
@@ -3234,6 +3251,40 @@ mod tests {
             "kept-cco",
             0,
             false,
+        );
+    }
+    /// 0ea S5-2（D2，2026-12-30）：`BackgroundTaskStarted.pre_formatted`
+    /// 分支也带 retrieval 取件提示（旧实现直接返回 body、盖掉
+    /// `retrieval_hint`）；hint 已含不重复；空 hint 原样返回。
+    #[test]
+    fn background_started_pre_formatted_appends_retrieval_hint_once() {
+        let mut bg = bg_started();
+        bg.pre_formatted = Some("[Command still running after 5s]\nTask: t1".into());
+        bg.retrieval_hint =
+            "Use get_task_output tool with task_ids=[\"t1\"] to retrieve the output.".into();
+        let text = ToolOutput::BackgroundTaskStarted(bg.clone()).to_prompt_format();
+        assert!(text.contains("Task: t1"), "{text}");
+        assert_eq!(
+            text.matches(&bg.retrieval_hint).count(),
+            1,
+            "pre_formatted 分支必须带 hint 且只带一次: {text}"
+        );
+        assert!(text.ends_with(&bg.retrieval_hint), "{text}");
+
+        let mut with_hint = bg.clone();
+        with_hint.pre_formatted = Some(format!("body\n{}", bg.retrieval_hint));
+        let text2 = ToolOutput::BackgroundTaskStarted(with_hint).to_prompt_format();
+        assert_eq!(
+            text2.matches(&bg.retrieval_hint).count(),
+            1,
+            "已含 hint 不得重复: {text2}"
+        );
+
+        let mut empty = bg;
+        empty.retrieval_hint = String::new();
+        assert_eq!(
+            ToolOutput::BackgroundTaskStarted(empty).to_prompt_format(),
+            "[Command still running after 5s]\nTask: t1"
         );
     }
 }

@@ -82,6 +82,26 @@ impl TaskWakeSuppressed {
     }
 }
 crate::register_resource!("grok_build", "TaskWakeSuppressed", TaskWakeSuppressed);
+/// 0ea S5-2（D1，2026-12-30）：inline `<system-reminder>` 通道（M1）交付
+/// 账的一次性槽——[`TaskCompletionReminder::collect_reminders`] 把本次
+/// **实际 surfaced** 的已完成后台任务 id 记在这里；
+/// `FinalizedToolset::finalize_output` 读走（清槽）并落到
+/// `ToolRunResult.completion_reminder_ids`，loop 据此补 `result_delivered`
+/// 交付账（复用 `B1_tool_result`/`direct`，不加枚举位）。
+#[derive(Clone, Debug, Default)]
+pub struct LastReminderTaskIds(pub Arc<std::sync::Mutex<Vec<String>>>);
+impl LastReminderTaskIds {
+    pub fn extend(&self, ids: impl IntoIterator<Item = String>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.extend(ids);
+    }
+    /// 取走并清空（一次性槽）。
+    pub fn take(&self) -> Vec<String> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *slot)
+    }
+}
+crate::register_resource!("grok_build", "LastReminderTaskIds", LastReminderTaskIds);
 /// Set of task IDs whose completion has already been surfaced as a
 /// `<system-reminder>`.  Persisted via `State<T>` so it survives across
 /// tool calls within a session.
@@ -710,29 +730,36 @@ impl Reminder for TaskCompletionReminder {
             for id in &consumed_ids {
                 state.reported.insert(id.clone());
             }
+            // 0ea S5-2（D1，2026-12-30）：只记**实际 surfaced** 的完成 id
+            // （`surface_reminders=false` 的压制臂不算送达，不得进交付账）。
+            let mut surfaced_ids: Vec<String> = Vec::new();
             if surface_reminders {
-                reminders.extend(
-                    tasks
-                        .iter()
-                        .filter(|task| {
-                            task.completed
-                                && !reserved_ids.contains(&task.task_id)
-                                && state.reported.insert(task.task_id.clone())
-                        })
-                        .map(|task| {
-                            format_bash_completion(
-                                task,
-                                task_output_name.as_deref(),
-                                read_tool_name.as_deref(),
-                            )
-                        }),
-                );
+                let surfaced: Vec<&TaskSnapshot> = tasks
+                    .iter()
+                    .filter(|task| {
+                        task.completed
+                            && !reserved_ids.contains(&task.task_id)
+                            && state.reported.insert(task.task_id.clone())
+                    })
+                    .collect();
+                surfaced_ids = surfaced.iter().map(|t| t.task_id.clone()).collect();
+                reminders.extend(surfaced.iter().map(|task| {
+                    format_bash_completion(
+                        task,
+                        task_output_name.as_deref(),
+                        read_tool_name.as_deref(),
+                    )
+                }));
             } else {
                 for task in &tasks {
                     if task.completed && !reserved_ids.contains(&task.task_id) {
                         state.reported.insert(task.task_id.clone());
                     }
                 }
+            }
+            if !surfaced_ids.is_empty() {
+                res.get_or_default::<LastReminderTaskIds>()
+                    .extend(surfaced_ids);
             }
             if let ToolOutput::BackgroundTaskStarted(bg) = tool_output {
                 let running: Vec<&TaskSnapshot> = tasks
@@ -1490,6 +1517,63 @@ mod tests {
         assert_eq!(first.len(), 1);
         let second = reminder.collect_reminders(shared, &output).await;
         assert!(second.is_empty(), "should not repeat");
+    }
+    /// 0ea S5-2（D1，2026-12-30）：reminder 命中并**实际 surfaced** 的
+    /// 后台任务 id 写入一次性槽 `LastReminderTaskIds`（`finalize_output`
+    /// 读走并落 `ToolRunResult.completion_reminder_ids`）；取走即空；
+    /// 第二次 collect 无提醒也不写新 id（同一 `ReportedTaskCompletions`
+    /// 账本去重）。
+    #[tokio::test]
+    async fn reminder_hits_fill_one_shot_task_id_slot() {
+        let shared = shared_with(vec![make_completed("t1"), make_completed("t2")]);
+        let reminder = TaskCompletionReminder;
+        let output = ToolOutput::Dynamic(serde_json::Value::Null.into());
+        let first = reminder.collect_reminders(shared.clone(), &output).await;
+        assert_eq!(first.len(), 2);
+        let ids = {
+            let mut res = shared.lock().await;
+            res.get_or_default::<LastReminderTaskIds>().take()
+        };
+        assert_eq!(ids, vec!["t1".to_string(), "t2".to_string()]);
+        {
+            let mut res = shared.lock().await;
+            assert!(
+                res.get_or_default::<LastReminderTaskIds>()
+                    .take()
+                    .is_empty(),
+                "一次性槽取走即空"
+            );
+        }
+        let second = reminder.collect_reminders(shared.clone(), &output).await;
+        assert!(second.is_empty());
+        let mut res = shared.lock().await;
+        assert!(
+            res.get_or_default::<LastReminderTaskIds>()
+                .take()
+                .is_empty(),
+            "账本去重后不得再次入槽"
+        );
+    }
+    /// 0ea S5-2（D1，2026-12-30）：`surface_reminders=false` 的压制臂
+    /// 只标 reported、不 surface——未送达 ≠ 已送达，不得进交付账。
+    #[tokio::test]
+    async fn suppressed_reminders_do_not_fill_task_id_slot() {
+        let shared = shared_with_reminders_disabled(vec![make_completed("bash-1")]);
+        let reminder = TaskCompletionReminder;
+        let output = ToolOutput::Dynamic(serde_json::Value::Null.into());
+        assert!(
+            reminder
+                .collect_reminders(shared.clone(), &output)
+                .await
+                .is_empty()
+        );
+        let mut res = shared.lock().await;
+        assert!(
+            res.get_or_default::<LastReminderTaskIds>()
+                .take()
+                .is_empty(),
+            "压制臂不得写 id 槽"
+        );
     }
     /// In a toolset that opts out of bash-completion reminders via
     /// `BashParams.surface_bg_completion_reminders = false` (compat

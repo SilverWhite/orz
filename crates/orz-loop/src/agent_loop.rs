@@ -11942,4 +11942,189 @@ mod tests {
         }));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 0ea S5-2（V1①②，2026-12-30）：「不轮询也有合理反馈」——测试宿主
+    /// 按合法边界 drain 完成事实；B1（工具结果间隙）与 B2（终答候选）都
+    /// 注入 `[结果投递]` 并落 `result_delivered{suppressed:false}`。
+    struct CompletionFactHost {
+        journal: JournalRecorder,
+        facts: std::sync::Mutex<std::collections::VecDeque<crate::host::CompletedTaskFact>>,
+    }
+
+    #[async_trait]
+    impl LoopHost for CompletionFactHost {
+        fn journal(&self) -> &JournalRecorder {
+            &self.journal
+        }
+        fn tools_registry(&self) -> &dyn crate::host::ToolRegistry {
+            &EmptyRegistry
+        }
+        fn session_cwd(&self) -> std::path::PathBuf {
+            self.journal.journal_dir().to_path_buf()
+        }
+        async fn request_permission(
+            &self,
+            _risk: RiskClass,
+            _tool: &str,
+            _args: &serde_json::Value,
+        ) -> Result<PermitDecision, PermitError> {
+            Ok(PermitDecision::AllowOnce)
+        }
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _args: serde_json::Value,
+            _call_id: &str,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ok_result())
+        }
+        async fn drain_completed_tasks(&self) -> Vec<crate::host::CompletedTaskFact> {
+            self.facts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect()
+        }
+    }
+
+    fn completed_fact(task_id: &str) -> crate::host::CompletedTaskFact {
+        crate::host::CompletedTaskFact {
+            task_id: task_id.to_string(),
+            report: format!(
+                "Background task \"{task_id}\" completed (exit code: 0).\nCommand: echo hi | Duration: 1.0s\n"
+            ),
+            exit_code: Some(0),
+        }
+    }
+
+    /// V1①：模型继续调工具 → B1 间隙（全部 tool replies 后）注入
+    /// `[结果投递]` 事实；`result_delivered` 的 boundary=B1_tool_result；
+    /// 整个 run 无 get_task_output 轮询。
+    #[tokio::test]
+    async fn b1_gap_delivers_completion_without_polling() {
+        let dir = test_dir();
+        let host = CompletionFactHost {
+            journal: JournalRecorder::new(dir.clone()),
+            facts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![completed_fact(
+                "bg-b1",
+            )])),
+        };
+        let fake = Arc::new(FakeProvider::new(vec![
+            ScriptedResponse::tool_calls(vec![tool_call("read_file", "call-b1-1")]),
+            ScriptedResponse::text("完成"),
+        ]));
+        let gateway: Arc<dyn ModelGateway> = fake.clone();
+        let controller = AgentLoopController::with_gateway(gateway);
+        controller
+            .run_turn(
+                &host,
+                "跑一段后台命令",
+                "RUN-B1-DELIVER",
+                MANIFEST,
+                0,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let events = events(&dir);
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == EventType::ResultDelivered)
+            .collect();
+        assert_eq!(delivered.len(), 1, "B1 边界恰一条交付账: {delivered:?}");
+        let p = &delivered[0].payload;
+        assert_eq!(p["result_source"], "background_task");
+        assert_eq!(p["source_id"], "bg-b1");
+        assert_eq!(p["boundary"], "B1_tool_result");
+        assert_eq!(p["delivery_mode"], "direct");
+        assert_eq!(p["suppressed"], false);
+        assert_eq!(p["dedupe_key"], "background_task:bg-b1");
+
+        let requests = fake.received_requests();
+        assert_eq!(requests.len(), 2, "tool round + final text round");
+        assert!(
+            requests[1].messages.iter().any(|m| {
+                m.role == Role::User
+                    && m.content.starts_with("[结果投递] ")
+                    && m.content.contains("bg-b1")
+            }),
+            "第二次请求必须带 B1 注入的 [结果投递] 事实: {:?}",
+            requests[1].messages
+        );
+        assert!(
+            requests.iter().all(|r| {
+                r.messages
+                    .iter()
+                    .all(|m| !m.content.contains("get_task_output"))
+            }),
+            "全程零轮询"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V1②：本轮为纯文本终答候选 → B2 注入一次 `[结果投递]` 后 `continue`
+    /// 续跑（保留该轮 assistant 文本）；`result_delivered` 的
+    /// boundary=B2_turn_end。
+    #[tokio::test]
+    async fn b2_turn_end_delivers_completion_without_polling() {
+        let dir = test_dir();
+        let host = CompletionFactHost {
+            journal: JournalRecorder::new(dir.clone()),
+            facts: std::sync::Mutex::new(std::collections::VecDeque::from(vec![completed_fact(
+                "bg-b2",
+            )])),
+        };
+        let fake = Arc::new(FakeProvider::new(vec![
+            ScriptedResponse::text("先给一段阶段答案"),
+            ScriptedResponse::text("续跑完成"),
+        ]));
+        let gateway: Arc<dyn ModelGateway> = fake.clone();
+        let controller = AgentLoopController::with_gateway(gateway);
+        controller
+            .run_turn(
+                &host,
+                "只回答不强求工具",
+                "RUN-B2-DELIVER",
+                MANIFEST,
+                0,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let events = events(&dir);
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == EventType::ResultDelivered)
+            .collect();
+        assert_eq!(delivered.len(), 1, "B2 边界恰一条交付账: {delivered:?}");
+        assert_eq!(delivered[0].payload["boundary"], "B2_turn_end");
+        assert_eq!(delivered[0].payload["source_id"], "bg-b2");
+        assert_eq!(delivered[0].payload["dedupe_key"], "background_task:bg-b2");
+
+        let requests = fake.received_requests();
+        assert_eq!(requests.len(), 2, "终答候选 → B2 注入 → 续跑一轮");
+        assert!(
+            requests[1].messages.iter().any(|m| {
+                m.role == Role::User
+                    && m.content.starts_with("[结果投递] ")
+                    && m.content.contains("bg-b2")
+            }),
+            "续跑请求必须带 B2 注入的 [结果投递] 事实: {:?}",
+            requests[1].messages
+        );
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|m| m.role == Role::Assistant && m.content.contains("先给一段阶段答案")),
+            "原终答段保留（句号边界分段续写）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
