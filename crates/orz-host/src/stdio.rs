@@ -96,6 +96,26 @@ fn ext_response_value(v: serde_json::Value) -> AgentResponse {
     AgentResponse::ExtMethodResponse(acp::ExtResponse::new(raw))
 }
 
+/// 0ea S2（411 批，B2）：`handle_session_prompt` 的机械附言（`user_notice`）
+/// 经 ACP `PromptResponse._meta["user_notice"]` 透传。旧实现把整个 JSON
+/// 值丢弃（`Ok(_) => PromptResponse::new(EndTurn)`）——空 `/btw` 的
+/// 「同时代补充：内容为空，未拉起执行。」、时代切换反馈、负担提醒等
+/// user_notice 在 stdio（Web/TUI）面全部消失（B2 现场「按了没反应」）。
+/// 载荷形状＝ACP `_meta` 对象内的扁平 `user_notice` 键（`_meta` 是协议
+/// 预留扩展位；无 notice 时不写 `_meta`）。
+fn prompt_response_from_value(value: &serde_json::Value) -> PromptResponse {
+    let mut response = PromptResponse::new(StopReason::EndTurn);
+    if let Some(notice) = value.get("user_notice").and_then(serde_json::Value::as_str) {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "user_notice".to_string(),
+            serde_json::Value::String(notice.to_string()),
+        );
+        response.meta = Some(meta);
+    }
+    response
+}
+
 /// 0dk S2（332）：`_orz/*` 参数兼容 camelCase（设计线格式）与既有
 /// snake_case（0di 面），两者都收。
 fn ext_session_id(params: &serde_json::Value) -> String {
@@ -233,8 +253,8 @@ impl acp::MessageHandler<acp::AgentSide> for StdioAgentHandler {
                     .handle_session_prompt(&session_id, &prompt)
                     .await
                 {
-                    Ok(_) => Ok(AgentResponse::PromptResponse(PromptResponse::new(
-                        StopReason::EndTurn,
+                    Ok(value) => Ok(AgentResponse::PromptResponse(prompt_response_from_value(
+                        &value,
                     ))),
                     // A user cancel is NOT an error — the protocol contract
                     // (agent-client-protocol-schema, session/cancel) requires
@@ -404,4 +424,42 @@ pub async fn run_stdio_server(server: Arc<AcpServer>, retrieval_enabled: bool) -
     server.set_gateway(sender);
     tokio::task::spawn_local(receiver.run());
     io_future.await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0ea S2（411 批，B2）：user_notice 经 PromptResponse `_meta` 透传
+    /// ——空 `/btw` 的机械回执曾有值无「路」：stdio 适配器 `Ok(_) =>`
+    /// 丢弃了 handle_session_prompt 的整个 JSON 值（旧实现），前端永远
+    /// 看不到 notice。裸值（无 notice）不得产生 `_meta` 键。
+    #[test]
+    fn prompt_response_carries_user_notice_in_meta() {
+        let value = serde_json::json!({
+            "session_id": "s",
+            "response": "",
+            "status": "completed",
+            "run_id": "",
+            "user_notice": "同时代补充：内容为空，未拉起执行。",
+        });
+        let response = prompt_response_from_value(&value);
+        let json = serde_json::to_value(&response).expect("serialize prompt response");
+        assert_eq!(json["stopReason"], "end_turn");
+        assert_eq!(
+            json["_meta"]["user_notice"],
+            "同时代补充：内容为空，未拉起执行。"
+        );
+
+        let plain = prompt_response_from_value(&serde_json::json!({
+            "session_id": "s",
+            "response": "ok",
+            "status": "completed",
+        }));
+        let plain_json = serde_json::to_value(&plain).expect("serialize prompt response");
+        assert!(
+            plain_json.get("_meta").is_none(),
+            "无 user_notice 时不得写 _meta 键: {plain_json}"
+        );
+    }
 }

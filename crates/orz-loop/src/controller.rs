@@ -827,6 +827,11 @@ pub struct AgentLoopController {
     /// 0dx：待落账时代事件载荷的**内部回退态**（仅裸测试/CLI——无共享
     /// 态句柄时兜底；生产路径走 `era_state.pending_era_event`）。
     pending_era_boundary: Mutex<Option<serde_json::Value>>,
+    /// 0ea S2（411 批，B2）：宿主 idle 路径解析出的 slash 命令收执载荷
+    /// （`slash_command_received`）——`run_turn` 在 `prompt_submitted` 之前
+    /// 落账（run_started → [era_boundary] → slash_command_received →
+    /// prompt_submitted）。取走即清。
+    pending_slash_command: Mutex<Option<serde_json::Value>>,
 }
 
 /// P2-14 S1：`board_stamp_pin` 的 RAII 守卫——主车道决策轮工具段持有，
@@ -1087,6 +1092,7 @@ impl AgentLoopController {
             era_state: None,
             era_usage_fold_baseline: Mutex::new((0, 0)),
             pending_era_boundary: Mutex::new(None),
+            pending_slash_command: Mutex::new(None),
             plan_enabled: false,
             plan_gate_enabled: false,
             plan_first_session_done: false,
@@ -1349,6 +1355,38 @@ impl AgentLoopController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// 0ea S2（411 批，B2）：登记宿主 idle 路径解析出的 slash 命令收执
+    /// 载荷（原样 `/btw …`／`/checkpoint …`；见
+    /// [`crate::era::slash_command_receipt`]）——`run_turn` 在
+    /// `prompt_submitted` 之前经 [`Self::journal_pending_slash_command`]
+    /// 落账（`slash_command_received`）。写入即等待本 run 取走。
+    pub fn set_pending_slash_command(&self, payload: serde_json::Value) {
+        *self
+            .pending_slash_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
+    }
+
+    /// 0ea S2（411 批，B2）：落账待命 slash 命令收执（恰在
+    /// `prompt_submitted` 之前——「收到命令」先于「提交剥前缀后的正文」）。
+    /// 取走即清；无待命＝no-op。
+    pub(crate) async fn journal_pending_slash_command(
+        &self,
+        writer: &mut EventWriter<'_>,
+    ) -> Result<(), crate::controller::AgentLoopError> {
+        let pending = self
+            .pending_slash_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(payload) = pending {
+            writer
+                .record(EventType::SlashCommandReceived, payload)
+                .await?;
+        }
+        Ok(())
     }
 
     /// 0dx：本 run meter 累计（调用数，prompt tokens）——宿主 run 尾把
@@ -1939,6 +1977,7 @@ impl AgentLoopController {
             era_state: None,
             era_usage_fold_baseline: Mutex::new((0, 0)),
             pending_era_boundary: Mutex::new(None),
+            pending_slash_command: Mutex::new(None),
             plan_enabled: false,
             plan_gate_enabled: false,
             plan_first_session_done: false,
@@ -4800,6 +4839,11 @@ impl AgentLoopController {
         // （宿主 idle 路径折叠——含裸 `/checkpoint` 的跨 run 待命载荷；恰在
         // `run_started` 之后、`prompt_submitted` 之前，时代切换先于新输入）。
         self.journal_pending_era_boundary(writer).await?;
+        // 0ea S2（411 批，B2）：slash 命令收执（原样 `/btw …`／
+        // `/checkpoint …`）——消息在 `prompt_submitted`（剥前缀后的正文）
+        // 之前落账：收到命令先于提交文本，`/btw` 自此有痕（B2 现场
+        // 「全 .gsa 零 /btw 痕迹」的可观测补口）。
+        self.journal_pending_slash_command(writer).await?;
         writer
             .record(
                 EventType::PromptSubmitted,
@@ -9323,6 +9367,27 @@ body"
             delivered,
             vec!["换新话题：实现 X", "补充一点", "机械直投不换代"]
         );
+        // 0ea S2（411 批，B2）：在途 slash 命令收执——`/btw 补充一点`／
+        // `/btw`／`/checkpoint` 各一条（原样文本＝剥前缀之前；机械项无
+        // 收执、无前缀项不是 slash 命令）。
+        let receipts: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|e| e.event_type == EventType::SlashCommandReceived)
+            .map(|e| {
+                (
+                    e.payload["command"].as_str().unwrap_or(""),
+                    e.payload["raw"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            receipts,
+            vec![
+                ("btw", "/btw 补充一点"),
+                ("btw", "/btw"),
+                ("checkpoint", "/checkpoint"),
+            ]
+        );
         // 对话面：era marker 在列（唯一存根）＋无前缀项成为新时代首条消息。
         assert!(
             conversation
@@ -9331,6 +9396,64 @@ body"
             "era marker missing: {conversation:?}"
         );
         assert!(conversation.iter().any(|m| m.content == "换新话题：实现 X"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0ea S2（411 批，B2）：宿主 idle 路径的 slash 命令收执——待命载荷
+    /// 在 `run_started` 之后、`prompt_submitted` 之前落账
+    /// （`slash_command_received` 原样命令）；`prompt_submitted` 仍是剥前缀
+    /// 后的正文；取走即清（无待命零收执）。
+    #[tokio::test]
+    async fn idle_slash_receipt_lands_between_started_and_prompt_submitted() {
+        let dir = test_dir();
+        let host = SupplementHost {
+            journal: JournalRecorder::new(dir.clone()),
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        };
+        let gateway: Arc<dyn ModelGateway> = Arc::new(FakeProvider::from_texts(vec!["收到"]));
+        let controller = AgentLoopController::with_gateway(gateway);
+        controller.set_pending_slash_command(crate::era::slash_command_receipt("btw", "/btw 补充"));
+        controller
+            .run_turn(
+                &host,
+                "补充",
+                "RUN-SLASH-RECEIPT",
+                MANIFEST,
+                0,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("run");
+
+        let events = read_supplement_test_events(&dir);
+        let types: Vec<EventType> = events.iter().map(|e| e.event_type.clone()).collect();
+        let started = types
+            .iter()
+            .position(|t| *t == EventType::RunStarted)
+            .expect("run_started");
+        let receipt = types
+            .iter()
+            .position(|t| *t == EventType::SlashCommandReceived)
+            .expect("slash_command_received missing");
+        let submitted = types
+            .iter()
+            .position(|t| *t == EventType::PromptSubmitted)
+            .expect("prompt_submitted");
+        assert!(
+            started < receipt && receipt < submitted,
+            "收执序应为 run_started → slash_command_received → prompt_submitted: {types:?}"
+        );
+        let payload = &events[receipt].payload;
+        assert_eq!(payload["command"], "btw");
+        assert_eq!(payload["raw"], "/btw 补充");
+        assert_eq!(payload["character_count"], 7);
+        assert_eq!(events[submitted].payload["prompt"], "补充");
+        assert!(
+            controller.pending_slash_command.lock().unwrap().is_none(),
+            "待命收执必须一次性取走"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

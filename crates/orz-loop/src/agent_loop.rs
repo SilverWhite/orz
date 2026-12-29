@@ -3536,8 +3536,19 @@ pub(crate) async fn run_agent_loop(
                 // 不再只 tracing）。已折叠项（预算越线回退后重试）不重折
                 // ——一次排队输入至多一次时代边界。
                 if !item.mechanical {
+                    // 0ea S2（411 批，B2）：在途 slash 命令收执——drain 分流
+                    // 点先落 `slash_command_received`（原样文本＝剥前缀之前），
+                    // 再走既有分流（`/btw` 投递；空 `/btw` 与在途
+                    // `/checkpoint` 的 GateDecision 审计）。`/btw` 的投递事实
+                    // 随后由 `supplement_delivered` 承载（剥前缀文本）。
                     match crate::era::parse_input_intent(&item.text) {
                         crate::era::InputIntent::EmptySameEra => {
+                            writer
+                                .record(
+                                    EventType::SlashCommandReceived,
+                                    crate::era::slash_command_receipt("btw", &item.text),
+                                )
+                                .await?;
                             writer
                                 .record(
                                     EventType::GateDecision,
@@ -3552,6 +3563,12 @@ pub(crate) async fn run_agent_loop(
                         crate::era::InputIntent::Checkpoint(_) => {
                             writer
                                 .record(
+                                    EventType::SlashCommandReceived,
+                                    crate::era::slash_command_receipt("checkpoint", &item.text),
+                                )
+                                .await?;
+                            writer
+                                .record(
                                     EventType::GateDecision,
                                     serde_json::json!({
                                         "gate": "era_supplement_intent",
@@ -3562,6 +3579,12 @@ pub(crate) async fn run_agent_loop(
                             continue;
                         }
                         crate::era::InputIntent::SameEra(rest) => {
+                            writer
+                                .record(
+                                    EventType::SlashCommandReceived,
+                                    crate::era::slash_command_receipt("btw", &item.text),
+                                )
+                                .await?;
                             item.text = rest;
                         }
                         crate::era::InputIntent::Plain => {

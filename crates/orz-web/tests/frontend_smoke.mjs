@@ -1393,6 +1393,42 @@ chatInput.dispatch('keydown', { key: 'ArrowDown' });
 assert.equal(chatInput.value, '历史样本\n继续编辑', '编辑后 Down 不得替换草稿');
 console.log('ok  0dy 时代命令直通／裸 checkpoint 扩展＋历史方向键边界');
 
+/* 0ea S2（411 批，B2）：user_notice 经 ACP PromptResponse `_meta` 透传——
+空 /btw 的机械回执必须上屏（旧实现 `void resp;` 丢弃 ⇒ 按了没反应）；
+无 notice 的响应不得凭空多出补充反馈行；全角「／」提示并保留草稿。 */
+resetView();
+vm.setRunning(false);
+acpMock.promptHandler = (msg, ws) =>
+  wsRespond(ws, msg.id, {
+    stopReason: 'end_turn',
+    _meta: { user_notice: '同时代补充：内容为空，未拉起执行。' },
+  });
+await sendFromInput('/btw');
+const noticeLine = state.content.items.find(
+  (it) => it.kind === 'message' && it.role === '系统' && String(it.content).includes('同时代补充：内容为空'),
+);
+assert.ok(noticeLine, '空 /btw 的 user_notice 必须经 _meta 上屏');
+const supplementLinesBefore = state.content.items.filter(
+  (it) => it.kind === 'message' && it.role === '系统' && String(it.content).includes('同时代补充'),
+).length;
+acpMock.promptHandler = (msg, ws) => wsRespond(ws, msg.id, { stopReason: 'end_turn' });
+await sendFromInput('普通输入');
+assert.equal(
+  state.content.items.filter(
+    (it) => it.kind === 'message' && it.role === '系统' && String(it.content).includes('同时代补充'),
+  ).length,
+  supplementLinesBefore,
+  '无 user_notice 的响应不得新增补充反馈行',
+);
+acpMock.promptHandler = null;
+chatInput.value = '／btw 全角命令';
+chatInput.dispatch('keydown', { key: 'Enter', shiftKey: false });
+await flush();
+assert.equal(chatInput.value, '／btw 全角命令', '全角「／」提示必须保留草稿（不得静默发出）');
+assert.ok(connBanner.textContent.includes('全角'), '全角「／」不被识别为命令必须有可见提示');
+chatInput.value = '';
+console.log('ok  0ea S2 user_notice 经 _meta 上屏＋全角斜杠可见提示');
+
 /* 14.5 运行态单一 owner：journal 不写状态栏；status 与 running 同源；
  *      Ctrl+Z 与停止按钮取同一 state.running，取消正确会话。 */
 vm.setRunning(false);

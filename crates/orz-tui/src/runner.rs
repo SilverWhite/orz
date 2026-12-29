@@ -515,6 +515,18 @@ async fn run_loop(
                                 // dismiss any orphaned permission dialog
                                 // defensively.
                                 app.dismiss_permission_dialog("运行已结束");
+                                // 0ea S2（411 批，B2）：宿主 user_notice 经
+                                // PromptResponse._meta 透传（stdio.rs）——空
+                                // /btw 的机械回执「内容为空，未拉起执行」、
+                                // 时代切换反馈等在此上屏（旧实现丢弃）。
+                                if let Some(notice) = response
+                                    .meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("user_notice"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    app.content.add_system_message(notice, false);
+                                }
                                 // Slice #9: a cancelled run restores its
                                 // prompt for editing (do_cancel already did
                                 // this — one-shot semantics make this a

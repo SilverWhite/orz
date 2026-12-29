@@ -117,6 +117,28 @@ fn session_new_and_prompt_over_real_frames() {
     );
     assert_eq!(prompted["result"]["stopReason"], "end_turn");
 
+    // 0ea S2（411 批，B2）：空 `/btw` 的机械 user_notice 经
+    // PromptResponse._meta 透传（旧实现 stdio 丢弃整个 JSON 值 ⇒ Web/TUI
+    // 面无反馈）；不拉起 run（下方 run 目录计数仍为 1）。
+    let btw_empty = roundtrip(
+        &mut writer,
+        &mut reader,
+        4,
+        "session/prompt",
+        serde_json::json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "/btw"}],
+        }),
+        &mut notifications,
+    );
+    assert_eq!(btw_empty["result"]["stopReason"], "end_turn");
+    assert!(
+        btw_empty["result"]["_meta"]["user_notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("同时代补充")),
+        "空 /btw 的 user_notice 必须经 _meta 透传: {btw_empty}"
+    );
+
     // Streaming slice: the host must have streamed text-delta notifications
     // over the wire before the prompt response.
     assert!(

@@ -4866,6 +4866,27 @@ impl AcpServer {
         // 当前时代内（era 不切换、黑板不清；设计稿 §2.5）。
         let (effective_prompt, era_trigger) =
             orz_loop::era::resolve_era_trigger(prompt, conversation.is_empty());
+        // 0ea S2（411 批，B2）：slash 命令收执——`/btw …`／`/checkpoint …`
+        // 的原样输入（剥前缀之前）登记为待落账 `slash_command_received`
+        // （controller 在 `prompt_submitted` 之前落账；`EmptySameEra` 已在
+        // 上方早返——无 run 无 journal，可见反馈走 user_notice）。B2 现场
+        // 「全 .gsa 零 /btw 痕迹」的可观测补口。
+        let slash_command_payload = match orz_loop::era::parse_input_intent(prompt) {
+            orz_loop::era::InputIntent::SameEra(_) => {
+                Some(orz_loop::era::slash_command_receipt("btw", prompt))
+            }
+            orz_loop::era::InputIntent::Checkpoint(_) => {
+                Some(orz_loop::era::slash_command_receipt("checkpoint", prompt))
+            }
+            _ => None,
+        };
+        // 0ea S2：idle `/btw <text>` 的可见收执（user_notice；前端经
+        // PromptResponse._meta 展示）——同代补充已投递、不换时代。
+        let btw_supplement_notice: Option<String> = matches!(
+            orz_loop::era::parse_input_intent(prompt),
+            orz_loop::era::InputIntent::SameEra(_)
+        )
+        .then(|| "同时代补充：已投递（不换时代，本时代继续）。".to_string());
         // P0-1（0dq，2026-10-25）：回合级写前落盘 sink——loop 在「声明入列
         // /工具结果入列」边界回调，这里沿 take-out 现场重建续接包落侧车。
         // 会话级字段（recall_log／负担档位／刻度水位）取 take-out 值：检查
@@ -5152,6 +5173,11 @@ impl AcpServer {
         let pre_run_conversation = carries_pending.then(|| conversation.clone());
         // 0dx：统一时代态注入（run 尾把 meter 增量计入共享态的新时代账面）。
         let controller = controller.with_era_usage(Some(era_state.clone()));
+        // 0ea S2（411 批，B2）：slash 命令收执随 run 落账（`prompt_submitted`
+        // 之前，见 `journal_pending_slash_command`）。
+        if let Some(payload) = slash_command_payload {
+            controller.set_pending_slash_command(payload);
+        }
 
         let run_result = controller
             .run_turn_with_cancel(
@@ -5372,20 +5398,20 @@ impl AcpServer {
                 // 用户侧机械附言（不进模型上下文）：0bf ③ 起为**单条**负担
                 // 提醒（复合总值口径——水位＋繁杂度增益；至多一条）。0dx：
                 // 时代切换反馈行与负担提醒并存时换行拼接（均为机械附言）。
-                match (burden_notice_text, era_fold_notice) {
-                    (Some(burden), Some(era)) => {
-                        payload["user_notice"] = serde_json::Value::String(format!(
-                            "{burden}
-{era}"
-                        ));
-                    }
-                    (Some(burden), None) => {
-                        payload["user_notice"] = serde_json::Value::String(burden);
-                    }
-                    (None, Some(era)) => {
-                        payload["user_notice"] = serde_json::Value::String(era);
-                    }
-                    (None, None) => {}
+                // 0ea S2（411 批，B2）：idle `/btw <text>` 的同代补充收执行
+                // 同列（「已投递、不换时代」可见反馈）。
+                let mut notices: Vec<String> = Vec::new();
+                if let Some(burden) = burden_notice_text {
+                    notices.push(burden);
+                }
+                if let Some(era) = era_fold_notice {
+                    notices.push(era);
+                }
+                if let Some(btw) = btw_supplement_notice {
+                    notices.push(btw);
+                }
+                if !notices.is_empty() {
+                    payload["user_notice"] = serde_json::Value::String(notices.join("\n"));
                 }
                 Ok(payload)
             }
@@ -8258,37 +8284,82 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(second["status"], "completed");
+                // 0ea S2（411 批，B2）：idle `/btw <text>` 同代补充的可见收执
+                // （user_notice；stdio 经 PromptResponse._meta 透传前端）。
+                assert!(
+                    second["user_notice"]
+                        .as_str()
+                        .is_some_and(|n| n.contains("同时代补充：已投递")),
+                    "idle /btw must carry a visible receipt: {second}"
+                );
+                assert!(
+                    first["user_notice"]
+                        .as_str()
+                        .is_none_or(|n| !n.contains("同时代补充")),
+                    "plain prompt must not carry a supplement receipt: {first}"
+                );
 
                 // Each prompt is its own run journal — a journal is a single-run
                 // hash chain with exactly one terminal event (2026-08-04 review P0).
                 let runs_dir = base.join(".gsa").join("runs");
-                let run_dirs: Vec<PathBuf> = std::fs::read_dir(&runs_dir)
+                let mut run_dirs: Vec<PathBuf> = std::fs::read_dir(&runs_dir)
                     .unwrap()
                     .map(|e| e.unwrap().path())
                     .collect();
+                run_dirs.sort();
                 assert_eq!(run_dirs.len(), 2, "one run journal per prompt");
 
                 for dir in run_dirs.iter() {
                     let replay =
                         orz_assurance::replay_journal(&dir.join("events.jsonl"), None, None, true);
                     assert!(replay.valid, "run journal invalid: {:?}", replay.errors);
-                    // THIN-HARNESS-REDESIGN R2a 审查处理 (2026-08-27): plan
-                    // 门普适摘除——两个 prompt 均为无门轮次（9 事件）。
-                    // 0ac S3①-b 收尾批（2026-09-15）：9 → 11，同上三件
-                    // 已提交批合法事件（检索族探针 / 请求头指纹 /
-                    // 资源档位快照）。0bi ⑩（2026-09-23）：纯文本短答跳过
-                    // 反例门省一轮——`counterexample_gate` + 第二个
-                    // `model_output` 消失：11 → 9。146 批差分（0.8.9 代
-                    // 窗口）：0bz S1 逐轮 `face_fingerprint` 事件入列
-                    // ⇒ 9 → 10（0.8.8 冻结位同形失败＝漂移先于本批）。
-                    // 0dh S2 随批对齐（298 批）：0df S2（287 批）的
-                    // `run_usage_metered` 终态前恰一条入列 ⇒ 10 → 11
-                    // （干净基线 c678c21b 同形失败＝漂移先于本批）。
-                    // 0dw S1 随批对齐（398 批）：逐调用 `model_call_usage`
-                    // 每次到达恰一条入列 ⇒ 11 → 12（单模型轮）。
-                    assert_eq!(replay.event_count, 12, "preflight + turn events");
                     assert_eq!(replay.terminal_event.as_deref(), Some("run_finished"));
                 }
+
+                // 0ea S2（411 批，B2）：`/btw world` 同时代补充——次 run 的
+                // 事件计数 12 → 13（`slash_command_received` 收执：原样
+                // slash 命令），`prompt_submitted.prompt` 为剥前缀正文
+                // "world"，`era_boundary` 不出现（不换时代）；收执先于提交。
+                // 计数沿革（前批，逐位保持）：THIN-HARNESS-REDESIGN R2a 9 →
+                // 0ac 11 → 0bi ⑩ 9 → 0bz 10 → 0dh 11 → 0dw 12 → 0ea S2：首 run
+                // 12／次 run 13。
+                let first_events = read_journal(&run_dirs[0].join("events.jsonl"));
+                let second_events = read_journal(&run_dirs[1].join("events.jsonl"));
+                assert_eq!(first_events.len(), 12, "plain prompt run event count");
+                assert_eq!(second_events.len(), 13, "btw supplement run event count");
+                assert!(
+                    first_events
+                        .iter()
+                        .all(|e| e.event_type != EventType::SlashCommandReceived),
+                    "plain prompt must not record slash_command_received"
+                );
+                let receipt = second_events
+                    .iter()
+                    .find(|e| e.event_type == EventType::SlashCommandReceived)
+                    .expect("slash_command_received missing");
+                assert_eq!(receipt.payload["command"], "btw");
+                assert_eq!(receipt.payload["raw"], "/btw world");
+                assert_eq!(receipt.payload["character_count"], 10);
+                let prompt = second_events
+                    .iter()
+                    .find(|e| e.event_type == EventType::PromptSubmitted)
+                    .expect("prompt_submitted missing");
+                assert_eq!(prompt.payload["prompt"], "world");
+                assert!(
+                    second_events
+                        .iter()
+                        .all(|e| e.event_type != EventType::EraBoundary),
+                    "/btw must not emit era_boundary"
+                );
+                let receipt_pos = second_events
+                    .iter()
+                    .position(|e| e.event_type == EventType::SlashCommandReceived)
+                    .unwrap();
+                let prompt_pos = second_events
+                    .iter()
+                    .position(|e| e.event_type == EventType::PromptSubmitted)
+                    .unwrap();
+                assert!(receipt_pos < prompt_pos, "receipt must precede submission");
 
                 let _ = std::fs::remove_dir_all(&base);
             })

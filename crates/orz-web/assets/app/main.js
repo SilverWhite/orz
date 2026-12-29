@@ -420,6 +420,21 @@ async function resyncBusyState({ fromAttach = false } = {}) {
 }
 
 
+/* 0ea S2（411 批，B2）：宿主 user_notice 经 ACP PromptResponse `_meta`
+ * 透传（stdio.rs `prompt_response_from_value`）——空 `/btw` 的「内容为空，
+ * 未拉起执行」、时代切换反馈、同代补充收执、负担提醒在此上屏。旧实现
+ * `void resp;` 把整个响应丢弃：空 /btw 按了没反应、无痕可诊断（B2）。 */
+function showUserNotice(resp) {
+  const notice =
+    resp && typeof resp === 'object' && resp._meta && typeof resp._meta.user_notice === 'string'
+      ? resp._meta.user_notice
+      : '';
+  if (!notice) return false;
+  vm.addSystemMessage(notice, false);
+  renderAll();
+  return true;
+}
+
 async function submitPrompt(text, isRetry = false) {
   const gate = promptGateReason();
   if (gate) {
@@ -480,7 +495,7 @@ async function submitPrompt(text, isRetry = false) {
     refreshExplorerData().catch(() => {});
     renderStatus();
     renderToolbar();
-    void resp;
+    showUserNotice(resp);
   } catch (e) {
     if (sessionId && currentRunSessionId === sessionId) currentRunSessionId = null;
     if (!state.serverBusy) vm.setRunning(false);
@@ -1813,9 +1828,19 @@ function runSlash(cmd) {
         return false;
       }
       const sessionId = acpSessionId;
-      void acp.sessionCheckpoint(sessionId).then(() => {
+      void acp.sessionCheckpoint(sessionId).then((resp) => {
         if (acpSessionId !== sessionId) return;
-        vm.addSystemMessage('检查点已建立：时代已切换', false);
+        // 0ea S2（411 批，B2）：宿主 user_notice 优先（如「时代切换未执行：
+        // 会话为空，无可折叠内容。」）；无 notice 才按 switched 事实落反馈
+        // ——旧实现一律报「已切换」，与宿主回执相反。
+        const notice = resp && typeof resp.user_notice === 'string' ? resp.user_notice : '';
+        if (notice) {
+          vm.addSystemMessage(notice, false);
+        } else if (resp && resp.switched === false) {
+          vm.addSystemMessage('检查点未执行（无可折叠内容）', true);
+        } else {
+          vm.addSystemMessage('检查点已建立：时代已切换', false);
+        }
         renderAll();
       }).catch((e) => flash(`检查点切换失败：${e.message || e}`));
       break;
@@ -1868,6 +1893,12 @@ function submitFromInput() {
   if (!text) return;
   if (text.startsWith('/')) {
     if (routeSlashInput(text)) chatInput.value = '';
+    return;
+  }
+  // 0ea S2（411 批，B2）：全角「／」不会被识别为命令（词法只认半角 /）——
+  // 可见提示并保留草稿，避免它当普通文本发出（B2 现场三选一之②）。
+  if (text.startsWith('／')) {
+    flash('全角「／」不被识别为命令：请改用半角 /（如 /btw 或 /checkpoint）');
     return;
   }
   // 318 P1-B1：只读门在清空输入之前——拒绝时草稿原样保留。

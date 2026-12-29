@@ -116,6 +116,18 @@ pub fn parse_input_intent(prompt: &str) -> InputIntent {
     InputIntent::Plain
 }
 
+/// 0ea S2（411 批，B2）：`slash_command_received` 事件载荷——原样 slash
+/// 命令（`command` ∈ btw|checkpoint；`raw` 原样输入；`character_count`＝
+/// raw 的 chars 口径，与 prompt_submitted 同尺）。宿主 idle 路径与
+/// loop-top drain 路径共用同一构造（单源，防漏键/口径漂移）。
+pub fn slash_command_receipt(command: &str, raw: &str) -> serde_json::Value {
+    serde_json::json!({
+        "command": command,
+        "raw": raw,
+        "character_count": raw.chars().count(),
+    })
+}
+
 /// 宿主 prompt 入口的换代裁决（0dv 403 抽取单源：acp_server 与 TUI/
 /// 测试同用；此前裁决内联在 `handle_session_prompt`，era 机械源跳过
 /// 无法独立钉测）。纯函数——prompt 句法 ＋ 会话是否为空（首输入）。
@@ -663,6 +675,22 @@ mod tests {
         let (e, t) = resolve_era_trigger("开场", true);
         assert_eq!(e, "开场");
         assert!(t.is_none(), "空会话首输入不换代");
+    }
+
+    /// 0ea S2（411 批，B2）：`slash_command_received` 载荷构造单源——
+    /// 原样命令、character_count＝raw chars（与 prompt_submitted 同尺）。
+    #[test]
+    fn slash_command_receipt_payload_shape() {
+        let p = slash_command_receipt("btw", "/btw 补充一下");
+        assert_eq!(p["command"], "btw");
+        assert_eq!(p["raw"], "/btw 补充一下");
+        assert_eq!(p["character_count"], 9);
+        let p = slash_command_receipt("checkpoint", "/checkpoint 修一下");
+        assert_eq!(p["command"], "checkpoint");
+        assert_eq!(
+            p["character_count"],
+            "/checkpoint 修一下".chars().count() as u64
+        );
     }
 
     use super::*;

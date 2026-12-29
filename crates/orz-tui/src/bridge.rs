@@ -182,6 +182,12 @@ pub fn run_event_to_tui(event: &RunEvent) -> TuiEvent {
         EventType::ToolHeartbeat => TuiEvent::Unknown {
             event_type: event.event_type.to_string(),
         },
+        // 0ea S2（411 批，B2）：slash 命令收执——journal-only 观测事实
+        // （模型面零注入；`/btw` 收执），TUI 回放降级 Unknown（同
+        // BudgetCueInjected／ToolHeartbeat 姿态）。
+        EventType::SlashCommandReceived => TuiEvent::Unknown {
+            event_type: event.event_type.to_string(),
+        },
         // 0ac S3①-b (2026-09-15): retrieval delivery facts — journal-only
         // neutral events (no TUI surface); degrade to Unknown for replay
         // display (same posture as BudgetCueInjected above).

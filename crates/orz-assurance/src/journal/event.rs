@@ -332,6 +332,18 @@ pub enum EventType {
     // text chars，>0）/text（非空）。
     SupplementDelivered,
 
+    // 0ea S2（411 批，B2 `/btw` 端到端）：slash 命令收执——输入以
+    // `/btw …`／`/checkpoint …` 触发并被宿主/loop 解析时落账（原样命令：
+    // command ∈ btw|checkpoint、raw 原文、character_count=raw chars）。
+    // 无法官族、无 Python 镜像新族（prompt_submitted／supplement_delivered
+    // 同姿态）：registry v02 条目＋payload schema＋fixtures 硬门，不变量由
+    // payload schema 与 loop/host 单元钉承载。idle 路径在 `run_started`
+    // 之后、`prompt_submitted` 之前（待命时代边界之后）落账；在途
+    // （loop-top drain 分流）路径在分流点落账。`/btw` 剥前缀后
+    // `prompt_submitted` 只剩正文——原样 slash 命令只在本事件留痕（B2
+    // 现场「零 /btw 痕迹」的可观测补口）。
+    SlashCommandReceived,
+
     // 0dw S1（2026-11-17，CONTEXT-FACE-SCALE-RULER-ALIGNMENT 缺陷 2）：逐调用
     // usage 落账面——每次 `ModelResponse` 到达（主车道与检索子代理共用同一
     // run journal，`usage_meter` 折算点同址）恰一条。载荷＝`agent_role` /
