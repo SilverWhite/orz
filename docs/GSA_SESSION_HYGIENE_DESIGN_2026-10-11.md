@@ -105,6 +105,7 @@
 
 - **`ORZ_GSA_ARCHIVE_ROOT`**：归档根覆盖（绝对路径原样；相对路径对工作区根解析；缺省 `.gsa/archives`）。orz-host 统一三处构造（打包/on-demand/水位），orz-web 读取侧同规则（跨 crate 小重复，登记为同一环境变量口径）。净室重跑可由宿主把归档根指到工作区外。
 - **`ORZ_GSA_HYGIENE=0|off|false`**：关断启动侧扫描（逃生舱；缺省开）。测试走注入变体（`_with(..., enabled)`）避免 env 竞态。
+  - **0ea S3 差量（2026-12-29，412 批）**：启动侧扫描改为**缺省关**（仅 `ORZ_GSA_HYGIENE=1|on|true|yes` 显式开启），且即使开启也只收卷无会话记录、无 lease 的孤儿足迹；`session/new` 与 `close_session` 不再自动归档。显式单会话 `orz archive`/Web「归档」语义不变。详见 [`412 批档`](audits/412_0EA_S3_SWEEP_SCOPE_AND_CLOSE_ARCHIVE_CLEANUP_2026-12-29.md)。
 
 ## §7 unarchive / delete 升级（裁决 D7）
 
