@@ -70,6 +70,8 @@ permission 决策、终态语法行）和工具结果。
 
 轻量 schema（≤ 200 token，超过拒绝/裁剪）：
 
+> **0ea S4 差量（2026-12-30，413 批）**：硬预算 200 → **400 token**；`open`/`constraints` 条目上限 3 → **5**；数组输入条目内的分号放行（分号只作文本形态的条目分隔符）；超限拒绝回显**各字段 token 占用**。详见 [`413 批档`](audits/413_0EA_S4_FRICTION_POWERSHELL_NOTES_STATE_WRITE_POLL_HINT_2026-12-30.md)。
+
 ```
 state v1
 goal: <一句话目标>

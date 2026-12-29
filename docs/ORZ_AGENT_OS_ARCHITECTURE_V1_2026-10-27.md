@@ -103,6 +103,7 @@ updated: <round/timestamp>
 
 - 6 个字段；`risks`/`decisions` 暂不单列，放 `open`/`notes`；若实际不够，v1.1 再加。
 - ≤ 200 token；超过拒绝写入并返回裁剪建议。
+  - **0ea S4 差量（2026-12-30，413 批）**：硬预算 200 → **400 token**（仍 provider tokenizer 硬计）；`open`/`constraints` 条目上限 3 → **5**；数组输入条目内的分号放行（分号只作文本形态的条目分隔符）；超限拒绝回显**各字段 token 占用**。详见 [`413 批档`](audits/413_0EA_S4_FRICTION_POWERSHELL_NOTES_STATE_WRITE_POLL_HINT_2026-12-30.md)。
 - 只在任务变化时写；不每轮刷新；`updated` 由系统写。
 - 存储：黑板 `state` 分区（与 plan/notes/findings 同级），持久化、跨压缩/截断保留；`state_history` 落 journal。
 - 工具：`state_read` / `state_write`（窄 schema、大小校验）；也允许 `blackboard_read/write section=state` 兼容。
