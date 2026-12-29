@@ -17,13 +17,13 @@
 
 | 步骤 | Windows（PowerShell） | Linux（sh） |
 |---|---|---|
-| 1. 解压 | 把 `orz.exe`、`orz-signer.exe`、`orz-acaf-provision.exe` 放入同一目录（例如 `C:\orz`）。 | `mkdir -p ~/orz && cd ~/orz`<br>`tar -xzf orz-0.9.18-linux-x86_64.tar.gz`<br>`chmod +x orz orz-signer orz-acaf-provision` |
+| 1. 解压 | 把 `orz.exe`、`orz-signer.exe`、`orz-acaf-provision.exe` 放入同一目录（例如 `C:\orz`）。 | `mkdir -p ~/orz && cd ~/orz`<br>`tar -xzf orz-0.9.19-linux-x86_64.tar.gz`<br>`chmod +x orz orz-signer orz-acaf-provision` |
 | 2. 配置 API Key | 存入 Windows 凭据管理器（Generic，目标名 `orz-deepseek/agent`；一次即可）：<br>`cmdkey /generic:orz-deepseek/agent /user:agent /pass:你的DeepSeek_API_Key` | 用环境变量（Windows 凭据管理器通道的显式例外）：<br>`export ORZ_DEEPSEEK_API_KEY=你的DeepSeek_API_Key` |
 | 3. 初始化安全签发（一次性） | `.\orz-acaf-provision.exe "$env:USERPROFILE\.orz-acaf\keystore" "$env:USERPROFILE\.orz-acaf\signer-manifest.json"`<br><br>ACAF 默认 fail-closed，未配置会拒绝启动 run（进程可用、run 拒绝执行）。 | `./orz-acaf-provision "$HOME/.orz-acaf/keystore" "$HOME/.orz-acaf/signer-manifest.json"` |
 | 4. 设置启动环境 | `$env:ORZ_ACAF_KEYSTORE = "$env:USERPROFILE\.orz-acaf\keystore"`<br>`$env:ORZ_ACAF_MANIFEST = "$env:USERPROFILE\.orz-acaf\signer-manifest.json"`<br>`$env:ORZ_ACAF_BINARY = "C:\orz\orz-signer.exe"` | `export ORZ_ACAF_KEYSTORE="$HOME/.orz-acaf/keystore"`<br>`export ORZ_ACAF_MANIFEST="$HOME/.orz-acaf/signer-manifest.json"`<br>`export ORZ_ACAF_BINARY="$HOME/orz/orz-signer"` |
 | 5. 运行 | `.\orz.exe`（交互 TUI）<br>`.\orz.exe -p "你的任务" --real`（无头模式）<br>`.\orz.exe web`（Web 工作台，打印本地带令牌地址） | `./orz`（交互 TUI）<br>`./orz -p "你的任务" --real`（无头模式）<br>`./orz web`（Web 工作台，打印本地带令牌地址） |
 
-发布包说明与完整性校验见 GitHub Release（最新 [v0.9.18](https://github.com/SilverWhite/orz/releases/tag/v0.9.18)，双平台包＋`SHA256SUMS`；历史版本注意：0.9.12 与 0.9.14-6 的 tag 均带再发行后缀 `-1`——首发行 tag `v0.9.12` 因 immutable release 删除后 tag 名被保留而不可复用，见 [346 档](docs/audits/346_CARRIER_REBUILD_AND_RELEASE_V0912_2026-10-24.md)）；0.1.0–0.5.1 试用包入口在 [`releases/`](releases/)。
+发布包说明与完整性校验见 GitHub Release（最新 [v0.9.19](https://github.com/SilverWhite/orz/releases/tag/v0.9.19)，双平台包＋`SHA256SUMS`；历史版本注意：0.9.12 与 0.9.14-6 的 tag 均带再发行后缀 `-1`——首发行 tag `v0.9.12` 因 immutable release 删除后 tag 名被保留而不可复用，见 [346 档](docs/audits/346_CARRIER_REBUILD_AND_RELEASE_V0912_2026-10-24.md)）；0.1.0–0.5.1 试用包入口在 [`releases/`](releases/)。
 
 ### 常用入口
 
@@ -107,12 +107,11 @@ orz 直接运行在真机上是设计选择。
 
 已知边界：不防已失陷的签发器、同用户恶意进程、内核级失陷与恶意模型服务；票据证明来源与授权，不证明命令明智；命令审查是尽力而为的词法匹配——变量拼接、别名、脚本内命令、`.NET`/解释器直调、编码混淆、Windows 短名／junction／UNC 未存在面仍不保证覆盖；维护 CLI 已有桥注入的 `ORZ_MAINTENANCE_TICKET` 令牌门＋命令面 block，TTY 确认未落（0dl 余项）；`.gsa` shell 读面为读全开放口径。真机默认无沙箱；权限缺省全自动审批（ADR-0010 §14.91 用户令 2026-10-25：日常与跑分姿态完全一致、全部能力缺省开启；`--no-yolo`／`ORZ_YOLO=0` 为唯一的 confirm-first 通路）——这是明确接受的高风险便利姿态，不应把 ACAF 票据描述为提示词注入后的独立意图授权；处理不可信网页、仓库或任务时应显式使用 `--no-yolo`，或把整套程序置于外部沙箱。该默认值按用户裁决保留，自 0.9.13 载体起在役（0.9.12 及更早为双轨过渡缺省或同态）。
 
-## 0.9.18 更新（2026-12-30）
+## 0.9.19 更新（2026-12-30）
 
-- **0ea 五问题修复（S1–S4）**：① 闲置唤醒崩溃修复——后台完成唤醒 run 改在 LocalSet 内创建（`spawn_local`），唤醒开火不再 panic（B3）；② 后台命令墙钟——`is_background: true` 不注入 600 秒默认超时（B4；省略 timeout 即无上限，显式 timeout 原样）；③ `/btw` 端到端生效——同代补充真正送达模型，`user_notice` 经 ACP `_meta` 透传并在 Web／TUI 可见，空闲态 slash 命令落新 journal 事件 `slash_command_received`（B2）；④ 会话卫生收窄——启动侧收卷缺省关（仅 `ORZ_GSA_HYGIENE=1` 显式开、只收无主孤儿），`session/new` 与关闭会话不再自动归档，显式归档不变（B1）；⑤ 摩擦修复——启用模板补 PowerShell 提示＋Windows heredoc pre-dispatch 纠正，`state_write` 预算 200→400 token（open／constraints ≤5）并回显各字段 token，非阻塞取件一次性 `[轮询提示]`（B5）。
-- **反馈优先信息回流（S5-2）**：reminder 通道补 `result_delivered` 交付账（复用 B1／direct，不加枚举位）；auto-bg 结果带 `Task: <id>` 行＋同源取件 hint；`get_task_output` 承诺句单源——不轮询也有合理反馈，不机械禁轮询（B6）。
-- **审查处置（416／417）**：state-write 事件 payload schema `estimated_tokens.maximum` 200→400 同步；reminder 交付槽改 per-call 键控（并行读批不串位）；`field_token_breakdown` 表头改为直接计数。
-- 其余为自 0.9.17 以来的累计内部修复与审查处置（406–417 批，完整流水见 [`docs/audits/`](docs/audits/)）。本版为 Windows／Linux musl 双平台同源出件。
+- **0eb 压缩边界约束／授权保真（S2 落码，423 批）**：四条压缩边界 marker（v0.4 分块压缩／分块截断／v0.3 折叠快照／v0.2 五段模板）新增机械「约束／授权」槽——取值 `state.constraints`（空态「（无）」，单源 `render_constraint_slot`）；槽行后恒随快照提示行（`约束快照: 压缩时快照（此后 state_write 不刷新本行；当前约束以 state_read 为准）`）；marker 构建后机械断言（槽缺失 ⇒ 记 `mechanical_audit_update{kind=context_scale, key=context_compressed.constraint_fidelity, anomaly=constraint_slot_missing}`，不阻断压缩、通过路径零事件）；四轨摘要存档同录槽行＋提示行（digest 绑定）。
+- **425 审查处置**：槽断言改整行等值（防嵌入/旧槽前缀误过）；v0.2／v0.3 压缩单次读 state（槽渲染与断言同快照）；audit 事件统一「事件唯一面」；断言事件后置于 `ContextCompressed` 之后（`summary_id` seq 口径复原）；schema description 同步。
+- 其余为自 0.9.18 以来的累计内部修复与审查处置（418–425 批，完整流水见 [`docs/audits/`](docs/audits/)）。本版为 Windows／Linux musl 双平台同源出件。
 
 ## 开发者入口
 
