@@ -5648,7 +5648,7 @@ dependencies = [
 
 [[package]]
 name = "orz-bin"
-version = "0.9.17"
+version = "0.9.18"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
