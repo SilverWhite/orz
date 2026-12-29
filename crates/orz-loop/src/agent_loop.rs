@@ -1049,6 +1049,12 @@ pub(crate) async fn run_template_compact(
         .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
         .and_then(|m| m.round);
     let ledger_hint_text = ledger_hint.map(|p| p.display().to_string());
+    // 0eb 425（P4-2）：state 单次读取——槽渲染（v0.3／v0.2 两轨）与 D3
+    // 断言共用同一快照。原实现分别在 slots 块 / make 闭包与断言处各读一次
+    //（两次读之间夹着存档写入与 digest），并发写黑板时可假报
+    // constraint_slot_missing。
+    let constraint_state = svc.blackboard.read().state.clone();
+    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     // 两分支各自赋值（v0.3 折叠快照 / v0.2 五段模板），事件与 marker 共用。
     // **v8（2026-09-16 勘误批）：语义轨 drain 分支退役**——模型自压改走
     // `compress_blocks_now`（按块、本地面零覆盖、`v0.4-分块压缩` marker）。
@@ -1078,6 +1084,7 @@ pub(crate) async fn run_template_compact(
                     locators,
                     budget,
                 },
+                &constraint_slot,
             )
         };
         let first = make(false);
@@ -1097,7 +1104,7 @@ pub(crate) async fn run_template_compact(
                 failure_annex = Some(notes.hidden_failure_rows);
             }
             crate::summary::SummarySlots {
-                constraints: crate::summary::render_constraint_slot(&bb.state),
+                constraints: constraint_slot.clone(),
                 purpose,
                 plan,
                 paths,
@@ -1131,17 +1138,14 @@ pub(crate) async fn run_template_compact(
         );
         (markdown, marker)
     };
-    // 0eb D3：四轨中的 v0.3／v0.2 两轨共用此处机械断言（marker 构建后即验；
-    // 违反只记账，不阻断）。state 与 marker 构建同一同步段读取。
-    let constraint_state = svc.blackboard.read().state.clone();
-    record_constraint_fidelity_if_broken(writer, &constraint_state, &marker, tool_rounds, None)
-        .await?;
     let digest = crate::summary::archive_digest(&markdown);
     messages.insert(
         insert_at,
         Message {
             role: Role::User,
-            content: marker,
+            // 425（P4-4）：断言挪到 ContextCompressed 之后，marker 仍需在场
+            // ⇒ 消息持一份克隆、本地留着供断言。
+            content: marker.clone(),
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning_content: None,
@@ -1183,6 +1187,11 @@ pub(crate) async fn run_template_compact(
             }),
         )
         .await?;
+    // 0eb D3（v0.3／v0.2 两轨共用）：marker 构建后机械断言；违反只记账，
+    // 不阻断。425（P4-4）**置于 ContextCompressed 之后**——`id` 的 seq 段
+    // 仍对应 context_compressed 事件 seq（见 id 生成处注释；原在事件前写
+    // 断言事件，异常路径使 summary_id 尾号不再等于该 seq）。
+    record_constraint_fidelity_if_broken(writer, &constraint_state, &marker, tool_rounds).await?;
     // 0am P8-b（2026-10-03，S2 §3 Ctx 认领）：压缩 marker → Ctx 通道
     // （总线注入；P9 零触发——不构成任何新触发条件）。
     svc.lif
@@ -1274,38 +1283,30 @@ fn blackboard_watermark_label(svc: &SharedLoopServices<'_>) -> String {
 /// （key=`context_compressed.constraint_fidelity`、anomaly=
 /// `constraint_slot_missing`，kind 复用既有 `context_scale`——零 schema
 /// 变更）；**不阻断压缩**（不重试、不 panic）；通过路径零事件。
+///
+/// 0eb 425（P4-4）：四轨统一为「事件唯一面」——同形四键 payload 直接
+/// 构造，不再写 `MechanicalAuditState` 表（原实现仅 v0.4 两轨入表，
+/// v0.2/v0.3 不入，且 v0.2/v0.3 调用方没有 run 级审查表可传）。
 async fn record_constraint_fidelity_if_broken(
     writer: &mut EventWriter<'_>,
     state: &crate::state::StateSection,
     marker: &str,
     round: u32,
-    audit: Option<&mut crate::mechanical_audit::MechanicalAuditState>,
 ) -> Result<(), AgentLoopError> {
     let Err(defect) = crate::summary::constraint_slot_fidelity(state, marker) else {
         return Ok(());
-    };
-    let summary = defect.summary();
-    let anomaly = crate::summary::CONSTRAINT_SLOT_MISSING_ANOMALY.to_string();
-    let payload = match audit {
-        Some(audit) => audit.record(
-            crate::summary::CONSTRAINT_SLOT_AUDIT_KEY,
-            round,
-            summary,
-            Some(anomaly),
-        ),
-        None => serde_json::json!({
-            "key": crate::summary::CONSTRAINT_SLOT_AUDIT_KEY,
-            "round": round,
-            "summary": summary,
-            "anomaly": anomaly,
-        }),
     };
     writer
         .record(
             EventType::MechanicalAuditUpdate,
             serde_json::json!({
                 "kind": crate::mechanical_audit::KIND_CONTEXT_SCALE,
-                "payload": payload,
+                "payload": {
+                    "key": crate::summary::CONSTRAINT_SLOT_AUDIT_KEY,
+                    "round": round,
+                    "summary": defect.summary(),
+                    "anomaly": crate::summary::CONSTRAINT_SLOT_MISSING_ANOMALY,
+                },
             }),
         )
         .await?;
@@ -1657,6 +1658,10 @@ async fn compress_blocks_now(
         local_face_full: true,
         ..locators.clone()
     };
+    // 0eb 425（P3-3／P4-2）：state 单次读取——槽进存档（digest 覆盖）、
+    // marker 与 D3 断言共用同一快照。
+    let constraint_state = svc.blackboard.read().state.clone();
+    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let markdown = format!(
         "# ORZ 会话压缩摘要（v8 分块压缩 {id}）\n\n\
          - 状态: complete（mode={mode}；按块压缩，主滑块以外的分块被替换为摘要）\n\
@@ -1664,7 +1669,10 @@ async fn compress_blocks_now(
          - 区间说明: {selection_note}\n\
          - 被处理轮次: 轮 {from}–{to}（{rounds} 轮）\n\
          - 模型面估算: 压缩前 {before}（释放 ≈{freed_tokens}tk token；压缩后读数见 marker 行）\n\
-         - 黑板会话: {session}\n- 摘要存档: {path}\n\
+         - 黑板会话: {session}\n\
+         - 约束／授权: {constraint_slot}\n\
+         - {constraint_note}\n\
+         - 摘要存档: {path}\n\
          - 回放档案: {replay}\n\n\
          ## 原文定位（四项）\n{locator_lines}\n\n\
          ## 机械摘要行（结构化轨）\n{rows}\n\n\
@@ -1679,6 +1687,8 @@ async fn compress_blocks_now(
         from = first_round + 1,
         to = last_round + 1,
         session = svc.session_id.unwrap_or("（无）"),
+        constraint_slot = constraint_slot,
+        constraint_note = crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE,
         path = archive_path.display(),
         replay = replay.join("\n"),
         locator_lines = locators.render_marker_lines(&archive_path, "（见 marker 行）"),
@@ -1700,8 +1710,6 @@ async fn compress_blocks_now(
         &ledger_locators,
         locators.journal_seq.map(|(from, _)| from),
     );
-    let constraint_state = svc.blackboard.read().state.clone();
-    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let marker = crate::model_face::compression_marker(
         &numbers,
         first_round,
@@ -1719,15 +1727,6 @@ async fn compress_blocks_now(
         &ledger_locators,
         &pointer_line,
     );
-    // 0eb D3（v0.4-分块压缩轨）：marker 构建后机械断言；违反只记账不阻断。
-    record_constraint_fidelity_if_broken(
-        writer,
-        &constraint_state,
-        &marker,
-        tool_rounds,
-        Some(audit),
-    )
-    .await?;
     let insert_at = ranges
         .get(first_round)
         .map(|&(start, _)| start)
@@ -1736,7 +1735,9 @@ async fn compress_blocks_now(
         insert_at,
         Message {
             role: Role::User,
-            content: marker,
+            // 425（P4-4）：断言挪到 ContextCompressed 之后，marker 仍需在场
+            // ⇒ 消息持一份克隆、本地留着供断言。
+            content: marker.clone(),
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning_content: None,
@@ -1772,6 +1773,10 @@ async fn compress_blocks_now(
             }),
         )
         .await?;
+    // 0eb D3（v0.4-分块压缩轨）：marker 构建后机械断言；违反只记账不阻断。
+    // 425（P4-4）：置于 ContextCompressed 之后——`id` 的 seq 段仍对应
+    // context_compressed 事件 seq（事件前写断言会打乱该口径）。
+    record_constraint_fidelity_if_broken(writer, &constraint_state, &marker, tool_rounds).await?;
     // 0am P8-b（2026-10-03，S2 §3 Ctx 认领）：压缩 marker → Ctx 通道
     // （总线注入；P9 零触发——不构成任何新触发条件）。
     svc.lif
@@ -2022,11 +2027,18 @@ async fn truncate_model_face_blocks(
         local_face_full: true,
     };
     let replay_text = replay.join("\n");
+    // 0eb 425（P3-3／P4-2）：state 单次读取——槽进存档（digest 覆盖）、
+    // marker 与 D3 断言共用同一快照。
+    let constraint_state = svc.blackboard.read().state.clone();
+    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let markdown = format!(
         "# ORZ 上下文分块截断记录（T1 {id}）\n\n\
          - 处理分块: {numbers}\n- 被截断: {count} 块 ≈{freed}tk token\n\
          - 被处理轮次: 轮 {from}–{to}\n- 触发: {trigger}\n\
-         - 黑板会话: {session}\n- 记录存档: {path}\n\
+         - 黑板会话: {session}\n\
+         - 约束／授权: {constraint_slot}\n\
+         - {constraint_note}\n\
+         - 记录存档: {path}\n\
          - 回放档案写入失败: {failed}\n- 台账写入失败: {ledger_failed}\n\
          - 回放档案:\n{replay_text}\n\n\
          ## 模型面声明\n{declaration}\n",
@@ -2041,6 +2053,8 @@ async fn truncate_model_face_blocks(
             "T1 硬截断（阶梯 500K 估算 ≈385K 真实；按越线重新武装）"
         },
         session = svc.session_id.unwrap_or("（无）"),
+        constraint_slot = constraint_slot,
+        constraint_note = crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE,
         path = archive_path.display(),
         failed = archive_write_failed,
         ledger_failed = ledger_write_failed,
@@ -2058,8 +2072,6 @@ async fn truncate_model_face_blocks(
         &ledger_locators,
         locators.journal_seq.map(|(from, _)| from),
     );
-    let constraint_state = svc.blackboard.read().state.clone();
-    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let marker = crate::model_face::truncation_marker(
         &numbers,
         first_round,
@@ -2073,14 +2085,7 @@ async fn truncate_model_face_blocks(
         &pointer_line,
     );
     // 0eb D3（v0.4-分块截断轨）：marker 构建后机械断言；违反只记账不阻断。
-    record_constraint_fidelity_if_broken(
-        writer,
-        &constraint_state,
-        &marker,
-        tool_rounds,
-        Some(audit),
-    )
-    .await?;
+    record_constraint_fidelity_if_broken(writer, &constraint_state, &marker, tool_rounds).await?;
     let insert_at = ranges
         .get(first_round)
         .map(|&(start, _)| start)
@@ -10963,6 +10968,11 @@ mod tests {
             // 三步全流程（窗口→再询问→截断）由专属钉覆盖。
             .with_t1_window_failures(2)
             .with_session_id(Some("SESSION-T1".to_string()));
+        // 0eb 425（P4-1 补洞）：v0.4 分块截断轨端到端槽钉——预置 constraints。
+        controller.blackboard().write().state = crate::state::StateSection {
+            constraints: vec!["c1".into(), "c2".into()],
+            ..Default::default()
+        };
         let dir = test_dir();
         let host = TestHost {
             journal: JournalRecorder::new(dir.clone()),
@@ -11062,6 +11072,47 @@ mod tests {
             }),
             "截断 marker 须随会话留存（恢复后块状态由此重建）"
         );
+
+        // ⑥ 0eb 425（P4-1 补洞）：v0.4 截断轨端到端——marker 带槽＋快照
+        // 提示行，截断存档同录槽；通过路径零 constraint_fidelity 事件。
+        let marker_msg = conversation
+            .iter()
+            .find(|m| m.content.contains("[前文上下文已压缩 v0.4-分块截断]"))
+            .expect("v0.4 截断 marker 在会话");
+        assert!(
+            marker_msg
+                .content
+                .lines()
+                .any(|l| l.trim_end() == "约束／授权: c1；c2"),
+            "v0.4 截断 marker 缺约束槽: {}",
+            marker_msg.content
+        );
+        assert!(
+            marker_msg
+                .content
+                .contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.4 截断 marker 缺快照提示行: {}",
+            marker_msg.content
+        );
+        let comp_dir = dir.join(".gsa").join("compaction");
+        let archive_dump: String = std::fs::read_dir(&comp_dir)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(
+            archive_dump.contains("- 约束／授权: c1；c2"),
+            "v0.4 截断存档缺槽: {archive_dump}"
+        );
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert!(cf.is_empty(), "通过路径零 constraint_fidelity 事件: {cf:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12245,7 +12296,7 @@ mod tests {
             ..Default::default()
         };
         let missing = "[前文上下文已压缩 v0.2]\n没有约束槽\n[/前文上下文已压缩]";
-        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 7, None)
+        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 7)
             .await
             .unwrap();
         let cf: Vec<_> = audit_events(&dir)
@@ -12269,7 +12320,7 @@ mod tests {
 
         // 通过路径：零新增事件。
         let good = "[前文上下文已压缩 v0.2]\n约束／授权: c1；c2\n[/前文上下文已压缩]";
-        record_constraint_fidelity_if_broken(&mut writer, &state, good, 8, None)
+        record_constraint_fidelity_if_broken(&mut writer, &state, good, 8)
             .await
             .unwrap();
         let cf: Vec<_> = audit_events(&dir)
@@ -12278,18 +12329,21 @@ mod tests {
             .collect();
         assert_eq!(cf.len(), 1, "通过路径不得新增事件: {cf:?}");
 
-        // 带审查表（compress/truncate 生产臂）：同 payload 形状＋表内一条。
-        let mut audit = crate::mechanical_audit::MechanicalAuditState::new();
-        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 9, Some(&mut audit))
+        // 二次负探针：同形四键 payload（425 P4-4 起四轨统一「事件唯一面」，
+        // 不再有 MechanicalAuditState 表分支）；round 随调用。
+        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 9)
             .await
             .unwrap();
-        assert_eq!(audit.entry_count(), 1);
         let cf: Vec<_> = audit_events(&dir)
             .into_iter()
             .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
             .collect();
         assert_eq!(cf.len(), 2);
         assert_eq!(cf[1].payload["payload"]["round"], 9);
+        assert_eq!(
+            cf[1].payload["payload"]["anomaly"],
+            "constraint_slot_missing"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12339,7 +12393,117 @@ mod tests {
             marker.contains("约束／授权: 禁止改协议；保留 0eb"),
             "v0.2 marker 缺约束槽: {marker}"
         );
+        // 0eb 425（P3-2）：快照提示行恒随槽行。
+        assert!(
+            marker.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.2 marker 缺快照提示行: {marker}"
+        );
+        // 0eb 425（P3-3）：存档同录槽＋提示行。
+        let archive_path = dir
+            .join(".gsa")
+            .join("compaction")
+            .join("compaction-RUN-0EB-TPL-0000.md");
+        let archive = std::fs::read_to_string(&archive_path).expect("v0.2 摘要存档");
+        assert!(archive.contains("## 约束／授权"), "{archive}");
+        assert!(archive.contains("禁止改协议；保留 0eb"), "{archive}");
+        assert!(
+            archive.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "{archive}"
+        );
         assert_eq!(blackboard.read().state, before_state, "V4 state 不损");
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert!(cf.is_empty(), "通过路径零事件: {cf:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0eb 425（P4-1 补洞）：v0.3 折叠快照轨的 `run_template_compact` 端到端
+    /// 钉（该轨 v8 后无生产调用方，此前只有 summary.rs 单测）——带槽＋快照
+    /// 提示行、state 不损、存档同录槽、通过路径零断言事件。
+    #[tokio::test]
+    async fn fold_template_compact_carries_constraint_slot_and_keeps_state() {
+        let dir = test_dir();
+        let host = CompactTestHost {
+            journal: JournalRecorder::new(dir.clone()),
+        };
+        let cfg = ContextCompactConfig::default();
+        let blackboard = Arc::new(SharedBlackboard::new());
+        blackboard.write().state = crate::state::StateSection {
+            constraints: vec!["禁止改协议".into(), "保留 0eb".into()],
+            ..Default::default()
+        };
+        let before_state = blackboard.read().state.clone();
+        let denial_state = Mutex::new(DenialState::default());
+        let pacing = AtomicU32::new(0);
+        let policy = AtomicU64::new(0);
+        let svc = compact_test_svc(&cfg, &blackboard, &denial_state, &pacing, &policy);
+        let mut writer = crate::controller::journal_event_writer(&host.journal, "RUN-0EB-FOLD");
+        let mut messages = compact_test_messages_with_payloads(60_000, 1);
+        // 轮章：c1（被压区间）r1、c2（保留尾）r2——r_keep 取自保留尾首条
+        // 声明消息的轮章 ⇒ Some(2)，配 fold_ctx=Some 进 v0.3 折叠快照分支。
+        for m in messages.iter_mut() {
+            if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+                m.round = Some(if m.tool_calls[0].call_id == "c2" {
+                    2
+                } else {
+                    1
+                });
+            }
+        }
+        let measured = crate::compact::estimate_messages_tokens(&messages);
+        let decision = run_template_compact(
+            &svc,
+            &mut writer,
+            &host,
+            &mut messages,
+            measured,
+            "rhythm",
+            true,
+            false,
+            0,
+            3,
+            1,
+            None,
+            Some(crate::summary::FoldSnapshotCtx {
+                current_round: 3,
+                current_domain: orz_assurance::lif::Domain::Normal,
+            }),
+            &crate::summary::LocatorPointers::default(),
+        )
+        .await
+        .expect("fold template compact executes");
+        assert_eq!(decision, CompactDecision::Executed);
+        let marker = &messages[1].content;
+        assert!(
+            marker.starts_with("[前文上下文已压缩 v0.3]"),
+            "应走 v0.3 折叠快照分支: {marker}"
+        );
+        assert!(
+            marker
+                .lines()
+                .any(|l| l.trim_end() == "约束／授权: 禁止改协议；保留 0eb"),
+            "v0.3 e2e marker 缺约束槽: {marker}"
+        );
+        assert!(
+            marker.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.3 e2e marker 缺快照提示行: {marker}"
+        );
+        assert_eq!(blackboard.read().state, before_state, "V4 state 不损");
+        let archive_path = dir
+            .join(".gsa")
+            .join("compaction")
+            .join("compaction-RUN-0EB-FOLD-0000.md");
+        let archive = std::fs::read_to_string(&archive_path).expect("v0.3 折叠快照存档");
+        assert!(
+            archive.contains("- 约束／授权: 禁止改协议；保留 0eb"),
+            "v0.3 e2e 存档缺槽: {archive}"
+        );
+        assert!(
+            archive.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.3 e2e 存档缺快照提示行: {archive}"
+        );
         let cf: Vec<_> = audit_events(&dir)
             .into_iter()
             .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)

@@ -1805,7 +1805,12 @@ pub fn compression_marker(
     };
     let archive_display = archive_path.display().to_string();
     let session_display = session.unwrap_or("（无）");
-    let constraint_line = format!("{}{constraint_slot}", crate::summary::CONSTRAINT_SLOT_LABEL);
+    // 0eb 425（P3-2）：槽行＋快照语义提示行（单源常量，四轨同形）。
+    let constraint_line = format!(
+        "{}{constraint_slot}\n{}",
+        crate::summary::CONSTRAINT_SLOT_LABEL,
+        crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE
+    );
     format!(
         "[前文上下文已压缩 {version}]\n\
          {BLOCK_MARKER_RANGE_LABEL}{}\n\
@@ -1853,7 +1858,12 @@ pub fn truncation_marker(
         format!("{pointer_line}\n")
     };
     let archive_display = archive_path.display().to_string();
-    let constraint_line = format!("{}{constraint_slot}", crate::summary::CONSTRAINT_SLOT_LABEL);
+    // 0eb 425（P3-2）：槽行＋快照语义提示行（单源常量，四轨同形）。
+    let constraint_line = format!(
+        "{}{constraint_slot}\n{}",
+        crate::summary::CONSTRAINT_SLOT_LABEL,
+        crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE
+    );
     format!(
         "[前文上下文已压缩 {version}]\n\
          {BLOCK_MARKER_RANGE_LABEL}{}\n\
@@ -3109,6 +3119,11 @@ mod tests {
         let markers = face_markers(&messages);
         // 0eb V1：v0.4 分块压缩 marker 携带机械「约束／授权」槽。
         assert!(marker.contains("约束／授权: c1；c2"), "{marker}");
+        // 0eb 425（P3-2）：快照语义提示行恒随槽行。
+        assert!(
+            marker.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.4 压缩 marker 缺快照提示行: {marker}"
+        );
         assert_eq!(
             markers.compressed.iter().copied().collect::<Vec<_>>(),
             vec![1, 2, 3, 5]
@@ -3149,6 +3164,11 @@ mod tests {
         let markers = face_markers(&messages);
         // 0eb V1：v0.4 分块截断 marker 携带机械「约束／授权」槽。
         assert!(marker.contains("约束／授权: c1；c2"), "{marker}");
+        // 0eb 425（P3-2）：快照语义提示行恒随槽行。
+        assert!(
+            marker.contains(crate::summary::CONSTRAINT_SLOT_SNAPSHOT_NOTE),
+            "v0.4 截断 marker 缺快照提示行: {marker}"
+        );
         assert_eq!(markers.state(1), BlockState::Truncated);
         assert_eq!(markers.state(3), BlockState::Live);
         // 幂等：重复出现同一 marker 不改变状态（块号去重）。
