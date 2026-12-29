@@ -624,6 +624,7 @@ impl AgentLoopController {
                         true,
                         false,
                         outcome_ref.rounds_since_compact,
+                        outcome_ref.tool_rounds,
                         self.context_compact.recent_tail_rounds,
                         // 检索车道不折叠：marker 不携带外挂台账提示。
                         None,

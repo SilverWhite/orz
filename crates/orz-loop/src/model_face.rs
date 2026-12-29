@@ -1774,6 +1774,7 @@ pub fn compression_marker(
     digest: &str,
     archive_path: &Path,
     session: Option<&str>,
+    constraint_slot: &str,
     mechanical_rows: &str,
     summary: Option<&str>,
     selection_note: &str,
@@ -1804,6 +1805,7 @@ pub fn compression_marker(
     };
     let archive_display = archive_path.display().to_string();
     let session_display = session.unwrap_or("（无）");
+    let constraint_line = format!("{}{constraint_slot}", crate::summary::CONSTRAINT_SLOT_LABEL);
     format!(
         "[前文上下文已压缩 {version}]\n\
          {BLOCK_MARKER_RANGE_LABEL}{}\n\
@@ -1813,6 +1815,7 @@ pub fn compression_marker(
          {pointer_display}\
          摘要存档: {archive_display}\n摘要 digest: sha256:{digest}\n\
          黑板会话: {session_display}\n\
+         {constraint_line}\n\
          {locator_lines}\n\
          == 机械摘要行（结构化轨：命令／动作／结果类） ==\n{mechanical_rows}\n\
          {semantic}\
@@ -1831,6 +1834,7 @@ pub fn truncation_marker(
     rounds_to: usize,
     freed_tokens: u64,
     archive_path: &Path,
+    constraint_slot: &str,
     locators: &crate::summary::LocatorPointers,
     replay: &str,
     ledger_locators: &[(u32, (u64, u64))],
@@ -1849,6 +1853,7 @@ pub fn truncation_marker(
         format!("{pointer_line}\n")
     };
     let archive_display = archive_path.display().to_string();
+    let constraint_line = format!("{}{constraint_slot}", crate::summary::CONSTRAINT_SLOT_LABEL);
     format!(
         "[前文上下文已压缩 {version}]\n\
          {BLOCK_MARKER_RANGE_LABEL}{}\n\
@@ -1857,6 +1862,7 @@ pub fn truncation_marker(
          {ledger_line}\n\
          {pointer_display}\
          截断记录存档: {archive_display}\n\
+         {constraint_line}\n\
          {locator_lines}\n\
          == 原文回放（按块） ==\n{replay}\n\
          == 模型面声明 ==\n{MODEL_FACE_DECLARATION}\n\
@@ -2742,6 +2748,7 @@ mod tests {
                 "0",
                 Path::new(".gsa/compaction/x.md"),
                 Some("sess"),
+                "（无）",
                 "[1] 轮次 1: read_file 目标=src/f0.rs",
                 None,
                 "",
@@ -2764,6 +2771,14 @@ mod tests {
         );
         // marker 本身留在模型面里（压缩后的摘要行）。
         assert!(face.iter().any(|m| is_block_marker(&m.content)));
+        // 0eb V2：空 constraints 时槽行恒在（「（无）」）。
+        assert!(
+            face.iter()
+                .find(|m| is_block_marker(&m.content))
+                .expect("marker in face")
+                .content
+                .contains("约束／授权: （无）")
+        );
         // 本地面零覆盖：`messages` 一条不少（只多出 marker）。
         assert_eq!(with_marker.len(), messages.len() + 1);
         // 主滑块内容逐字保留（最后一轮原文仍在）。
@@ -3031,6 +3046,7 @@ mod tests {
                 residual.last_round,
                 0,
                 Path::new(".gsa/compaction/x.md"),
+                "（无）",
                 &crate::summary::LocatorPointers::default(),
                 "- 块#1 …",
                 &[],
@@ -3041,6 +3057,14 @@ mod tests {
             reasoning_content: None,
             round: None,
         });
+        // 0eb V2：v0.4 分块截断 marker 空态槽行恒在。
+        assert!(
+            poisoned
+                .last()
+                .expect("truncation marker")
+                .content
+                .contains("约束／授权: （无）")
+        );
         let face = build_model_face(&poisoned, &params).expect("face");
         let newest = messages.last().expect("末轮消息");
         assert!(
@@ -3065,6 +3089,7 @@ mod tests {
             "digest",
             Path::new("a.md"),
             None,
+            "c1；c2",
             "rows",
             Some("[SEMANTIC_SUMMARY] 目标: x"),
             "",
@@ -3082,6 +3107,8 @@ mod tests {
             round: None,
         }];
         let markers = face_markers(&messages);
+        // 0eb V1：v0.4 分块压缩 marker 携带机械「约束／授权」槽。
+        assert!(marker.contains("约束／授权: c1；c2"), "{marker}");
         assert_eq!(
             markers.compressed.iter().copied().collect::<Vec<_>>(),
             vec![1, 2, 3, 5]
@@ -3105,6 +3132,7 @@ mod tests {
             3,
             88_000,
             Path::new("a.md"),
+            "c1；c2",
             &crate::summary::LocatorPointers::default(),
             "- 块#1 …",
             &[],
@@ -3112,13 +3140,15 @@ mod tests {
         );
         let messages = vec![Message {
             role: Role::User,
-            content: marker,
+            content: marker.clone(),
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning_content: None,
             round: None,
         }];
         let markers = face_markers(&messages);
+        // 0eb V1：v0.4 分块截断 marker 携带机械「约束／授权」槽。
+        assert!(marker.contains("约束／授权: c1；c2"), "{marker}");
         assert_eq!(markers.state(1), BlockState::Truncated);
         assert_eq!(markers.state(3), BlockState::Live);
         // 幂等：重复出现同一 marker 不改变状态（块号去重）。

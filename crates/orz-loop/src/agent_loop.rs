@@ -906,6 +906,8 @@ pub(crate) async fn run_template_compact(
     force: bool,
     guard_failed: bool,
     rounds_since: u32,
+    // 0eb D3：机械审计条目的轮字段（`mechanical_audit_update.round`）。
+    tool_rounds: u32,
     tail: usize,
     // FUS-LEDGER-FOLD-STATE external-file design (2026-08-18, ADR-0010
     // §14.28 审查修复): the external-ledger path hint for the marker —
@@ -1095,6 +1097,7 @@ pub(crate) async fn run_template_compact(
                 failure_annex = Some(notes.hidden_failure_rows);
             }
             crate::summary::SummarySlots {
+                constraints: crate::summary::render_constraint_slot(&bb.state),
                 purpose,
                 plan,
                 paths,
@@ -1128,6 +1131,11 @@ pub(crate) async fn run_template_compact(
         );
         (markdown, marker)
     };
+    // 0eb D3：四轨中的 v0.3／v0.2 两轨共用此处机械断言（marker 构建后即验；
+    // 违反只记账，不阻断）。state 与 marker 构建同一同步段读取。
+    let constraint_state = svc.blackboard.read().state.clone();
+    record_constraint_fidelity_if_broken(writer, &constraint_state, &marker, tool_rounds, None)
+        .await?;
     let digest = crate::summary::archive_digest(&markdown);
     messages.insert(
         insert_at,
@@ -1259,6 +1267,49 @@ fn blackboard_watermark_label(svc: &SharedLoopServices<'_>) -> String {
         bytes as f64 / 1_000_000.0,
         budget / 1_000_000
     )
+}
+
+/// 0eb D3（2026-12-30）：压缩边界机械断言——marker 构建后立即校验
+/// 「约束／授权」槽保真。违反 ⇒ 落一条 `mechanical_audit_update` 记账
+/// （key=`context_compressed.constraint_fidelity`、anomaly=
+/// `constraint_slot_missing`，kind 复用既有 `context_scale`——零 schema
+/// 变更）；**不阻断压缩**（不重试、不 panic）；通过路径零事件。
+async fn record_constraint_fidelity_if_broken(
+    writer: &mut EventWriter<'_>,
+    state: &crate::state::StateSection,
+    marker: &str,
+    round: u32,
+    audit: Option<&mut crate::mechanical_audit::MechanicalAuditState>,
+) -> Result<(), AgentLoopError> {
+    let Err(defect) = crate::summary::constraint_slot_fidelity(state, marker) else {
+        return Ok(());
+    };
+    let summary = defect.summary();
+    let anomaly = crate::summary::CONSTRAINT_SLOT_MISSING_ANOMALY.to_string();
+    let payload = match audit {
+        Some(audit) => audit.record(
+            crate::summary::CONSTRAINT_SLOT_AUDIT_KEY,
+            round,
+            summary,
+            Some(anomaly),
+        ),
+        None => serde_json::json!({
+            "key": crate::summary::CONSTRAINT_SLOT_AUDIT_KEY,
+            "round": round,
+            "summary": summary,
+            "anomaly": anomaly,
+        }),
+    };
+    writer
+        .record(
+            EventType::MechanicalAuditUpdate,
+            serde_json::json!({
+                "kind": crate::mechanical_audit::KIND_CONTEXT_SCALE,
+                "payload": payload,
+            }),
+        )
+        .await?;
+    Ok(())
 }
 
 /// 请求**静态开销**估算（0dw S1 起 provider tokenizer 同尺）：系统提示词
@@ -1649,6 +1700,8 @@ async fn compress_blocks_now(
         &ledger_locators,
         locators.journal_seq.map(|(from, _)| from),
     );
+    let constraint_state = svc.blackboard.read().state.clone();
+    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let marker = crate::model_face::compression_marker(
         &numbers,
         first_round,
@@ -1657,6 +1710,7 @@ async fn compress_blocks_now(
         &digest,
         &archive_path,
         svc.session_id,
+        &constraint_slot,
         &mechanical_rows,
         summary,
         &selection_note,
@@ -1665,6 +1719,15 @@ async fn compress_blocks_now(
         &ledger_locators,
         &pointer_line,
     );
+    // 0eb D3（v0.4-分块压缩轨）：marker 构建后机械断言；违反只记账不阻断。
+    record_constraint_fidelity_if_broken(
+        writer,
+        &constraint_state,
+        &marker,
+        tool_rounds,
+        Some(audit),
+    )
+    .await?;
     let insert_at = ranges
         .get(first_round)
         .map(|&(start, _)| start)
@@ -1995,17 +2058,29 @@ async fn truncate_model_face_blocks(
         &ledger_locators,
         locators.journal_seq.map(|(from, _)| from),
     );
+    let constraint_state = svc.blackboard.read().state.clone();
+    let constraint_slot = crate::summary::render_constraint_slot(&constraint_state);
     let marker = crate::model_face::truncation_marker(
         &numbers,
         first_round,
         last_round,
         freed_tokens,
         &archive_path,
+        &constraint_slot,
         &locators,
         &replay_text,
         &ledger_locators,
         &pointer_line,
     );
+    // 0eb D3（v0.4-分块截断轨）：marker 构建后机械断言；违反只记账不阻断。
+    record_constraint_fidelity_if_broken(
+        writer,
+        &constraint_state,
+        &marker,
+        tool_rounds,
+        Some(audit),
+    )
+    .await?;
     let insert_at = ranges
         .get(first_round)
         .map(|&(start, _)| start)
@@ -7268,6 +7343,7 @@ mod tests {
             false,
             false,
             0,
+            0,
             // 0ah 收口清理批：tail=1 ⇒ 两轮里压掉 1 轮，kept_start 可解。
             1,
             None,
@@ -7373,6 +7449,7 @@ mod tests {
             false, // 非 force——本测试的主语
             false,
             0,
+            0,
             1,
             None,
             None,
@@ -7434,6 +7511,7 @@ mod tests {
             false,
             false,
             0,
+            0,
             1,
             None,
             None,
@@ -7474,6 +7552,7 @@ mod tests {
             "rhythm",
             true,
             false,
+            0,
             0,
             // tail=1 ⇒ marker 删除后重算保留起点（c2 轮起点），压掉 c1 轮。
             1,
@@ -7607,6 +7686,7 @@ mod tests {
             "rhythm",
             true,
             false,
+            0,
             0,
             1,
             None,
@@ -8369,6 +8449,11 @@ mod tests {
             .with_slider_window_tokens(1_000)
             .with_model_face_block_tokens(1_000)
             .with_context_scale_ladder(v8_test_ladder(1_000_000, 1_000_000_000));
+        // 0eb V1：v0.4 分块压缩轨的「约束／授权」槽端到端钉。
+        controller.blackboard().write().state = crate::state::StateSection {
+            constraints: vec!["c1".into(), "c2".into()],
+            ..Default::default()
+        };
         let dir = test_dir();
         let host = TestHost {
             journal: JournalRecorder::new(dir.clone()),
@@ -8451,6 +8536,23 @@ mod tests {
         assert_eq!(compact.len(), 1, "语义轨恰压一次: {compact:?}");
         assert_eq!(compact[0]["mode"], "model_summary");
         assert_eq!(compact[0]["reason"], "model_selected");
+
+        // ⑥ 0eb V1/V3：压缩 marker 带机械「约束／授权」槽；通过路径零断言事件。
+        let marker_msg = requests
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .find(|m| m.content.contains("[前文上下文已压缩 v0.4-分块压缩]"))
+            .expect("v0.4 压缩 marker 在压缩后模型面");
+        assert!(
+            marker_msg.content.contains("约束／授权: c1；c2"),
+            "v0.4 压缩 marker 缺约束槽: {}",
+            marker_msg.content
+        );
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert!(cf.is_empty(), "通过路径零 constraint_fidelity 事件: {cf:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12125,6 +12227,124 @@ mod tests {
                 .any(|m| m.role == Role::Assistant && m.content.contains("先给一段阶段答案")),
             "原终答段保留（句号边界分段续写）"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 0eb（S2，2026-12-30）：压缩边界约束／授权保真测试钉 ──────────────
+
+    /// V3 负探针＋通过路径零事件：人为构造缺槽 marker ⇒ 恰一条
+    /// `mechanical_audit_update{key=context_compressed.constraint_fidelity,
+    /// anomaly=constraint_slot_missing}`；好 marker ⇒ 零新增事件。
+    #[tokio::test]
+    async fn constraint_fidelity_audit_negative_probe_emits_exactly_one_and_pass_path_zero() {
+        let dir = test_dir();
+        let journal = JournalRecorder::new(dir.clone());
+        let mut writer = crate::controller::journal_event_writer(&journal, "RUN-0EB-CF");
+        let state = crate::state::StateSection {
+            constraints: vec!["c1".into(), "c2".into()],
+            ..Default::default()
+        };
+        let missing = "[前文上下文已压缩 v0.2]\n没有约束槽\n[/前文上下文已压缩]";
+        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 7, None)
+            .await
+            .unwrap();
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert_eq!(cf.len(), 1, "缺槽恰一条事件: {cf:?}");
+        assert_eq!(
+            cf[0].payload["kind"],
+            crate::mechanical_audit::KIND_CONTEXT_SCALE
+        );
+        assert_eq!(cf[0].payload["payload"]["round"], 7);
+        assert_eq!(
+            cf[0].payload["payload"]["anomaly"],
+            "constraint_slot_missing"
+        );
+        assert_eq!(
+            cf[0].payload["payload"]["summary"],
+            "constraint_slot_missing expected_items=2 slot_empty=false"
+        );
+
+        // 通过路径：零新增事件。
+        let good = "[前文上下文已压缩 v0.2]\n约束／授权: c1；c2\n[/前文上下文已压缩]";
+        record_constraint_fidelity_if_broken(&mut writer, &state, good, 8, None)
+            .await
+            .unwrap();
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert_eq!(cf.len(), 1, "通过路径不得新增事件: {cf:?}");
+
+        // 带审查表（compress/truncate 生产臂）：同 payload 形状＋表内一条。
+        let mut audit = crate::mechanical_audit::MechanicalAuditState::new();
+        record_constraint_fidelity_if_broken(&mut writer, &state, missing, 9, Some(&mut audit))
+            .await
+            .unwrap();
+        assert_eq!(audit.entry_count(), 1);
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert_eq!(cf.len(), 2);
+        assert_eq!(cf[1].payload["payload"]["round"], 9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V1/V2/V4/V6：v0.2 模板压缩轨带槽、state 不损、通过路径零断言事件。
+    #[tokio::test]
+    async fn template_compact_carries_constraint_slot_and_keeps_state() {
+        let dir = test_dir();
+        let host = CompactTestHost {
+            journal: JournalRecorder::new(dir.clone()),
+        };
+        let cfg = ContextCompactConfig::default();
+        let blackboard = Arc::new(SharedBlackboard::new());
+        blackboard.write().state = crate::state::StateSection {
+            constraints: vec!["禁止改协议".into(), "保留 0eb".into()],
+            ..Default::default()
+        };
+        let before_state = blackboard.read().state.clone();
+        let denial_state = Mutex::new(DenialState::default());
+        let pacing = AtomicU32::new(0);
+        let policy = AtomicU64::new(0);
+        let svc = compact_test_svc(&cfg, &blackboard, &denial_state, &pacing, &policy);
+        let mut writer = crate::controller::journal_event_writer(&host.journal, "RUN-0EB-TPL");
+        let mut messages = compact_test_messages_with_payloads(60_000, 1);
+        let measured = crate::compact::estimate_messages_tokens(&messages);
+        let decision = run_template_compact(
+            &svc,
+            &mut writer,
+            &host,
+            &mut messages,
+            measured,
+            "rhythm",
+            true,
+            false,
+            0,
+            3,
+            1,
+            None,
+            None,
+            &crate::summary::LocatorPointers::default(),
+        )
+        .await
+        .expect("template compact executes");
+        assert_eq!(decision, CompactDecision::Executed);
+        let marker = &messages[1].content;
+        assert!(
+            marker.contains("约束／授权: 禁止改协议；保留 0eb"),
+            "v0.2 marker 缺约束槽: {marker}"
+        );
+        assert_eq!(blackboard.read().state, before_state, "V4 state 不损");
+        let cf: Vec<_> = audit_events(&dir)
+            .into_iter()
+            .filter(|e| e.payload["payload"]["key"] == crate::summary::CONSTRAINT_SLOT_AUDIT_KEY)
+            .collect();
+        assert!(cf.is_empty(), "通过路径零事件: {cf:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

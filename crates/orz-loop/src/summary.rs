@@ -18,6 +18,7 @@
 use std::path::Path;
 
 use crate::blackboard::{Blackboard, PlanStep, StepStatus};
+use crate::state::StateSection;
 use orz_assurance::journal::sha256_hex;
 use orz_assurance::lif::Domain;
 
@@ -35,6 +36,60 @@ pub const ARCHIVE_WRITE_MAX_ATTEMPTS: usize = 3;
 /// 「（无注意事项）」与更早的「（未设置）」/空串混用。
 pub const NOTES_FACTS_EMPTY: &str = "（无）";
 
+/// 0eb（S2，2026-12-30）：压缩边界 marker 的机械「约束／授权」槽标签。
+/// 槽值源＝`blackboard.state.constraints`（`state.rs` 的规范化存储），
+/// 四轨共用 [`render_constraint_slot`] 单源；空态与五段槽同口径「（无）」。
+pub const CONSTRAINT_SLOT_LABEL: &str = "约束／授权: ";
+
+/// 0eb 机械断言的 `mechanical_audit_update` key / anomaly 常量（四轨同源）。
+pub const CONSTRAINT_SLOT_AUDIT_KEY: &str = "context_compressed.constraint_fidelity";
+pub const CONSTRAINT_SLOT_MISSING_ANOMALY: &str = "constraint_slot_missing";
+
+/// 0eb D1：槽值单源渲染。`state.constraints` 为空 ⇒ 「（无）」；非空 ⇒
+/// 按原序以「；」连接（单行；marker 各行带标签语义）。零模型调用。
+pub fn render_constraint_slot(state: &StateSection) -> String {
+    if state.constraints.is_empty() {
+        NOTES_FACTS_EMPTY.to_string()
+    } else {
+        state.constraints.join("；")
+    }
+}
+
+/// 0eb D3：压缩边界机械断言缺陷描述（槽行缺失）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstraintSlotDefect {
+    pub expected_items: usize,
+    pub slot_empty: bool,
+}
+
+impl ConstraintSlotDefect {
+    /// 与设计稿 §D3 逐字同形的 summary 自由文本。
+    pub fn summary(&self) -> String {
+        format!(
+            "constraint_slot_missing expected_items={} slot_empty={}",
+            self.expected_items, self.slot_empty
+        )
+    }
+}
+
+/// 0eb D3：压缩后机械断言——`state.constraints` 非空 ⇒ marker 须逐字含完整
+/// 槽行 `约束／授权: <joined>`；空 ⇒ 须含 `约束／授权: （无）`。通过 ⇒ Ok；
+/// 违反 ⇒ Err（由调用方记账报警，**不阻断压缩**）。
+pub fn constraint_slot_fidelity(
+    state: &StateSection,
+    marker: &str,
+) -> Result<(), ConstraintSlotDefect> {
+    let expected_line = format!("{CONSTRAINT_SLOT_LABEL}{}", render_constraint_slot(state));
+    if marker.contains(&expected_line) {
+        Ok(())
+    } else {
+        Err(ConstraintSlotDefect {
+            expected_items: state.constraints.len(),
+            slot_empty: state.constraints.is_empty(),
+        })
+    }
+}
+
 /// 后续衔接槽固定中性占位（阶段 (c) 定稿，设计 §4.4.2）：不聚合任何
 /// 「当前步/下一步/待办」——助理层不变量=不理解语义，机械建议可能与主
 /// 模型实际评估冲突；措辞显式声明「后续衔接由主模型自行判断」，仅保留
@@ -51,9 +106,11 @@ pub const MECHANICAL_CONTINUATION_PLACEHOLDER: &str = "（后续衔接由主模�
 /// 相对 200K 触发窗口可忽略——登记于 P2-14 复审处理）。
 pub const SUMMARY_MARKER_ESTIMATE_TOKENS: u64 = 11_000;
 
-/// The five summary slots.
+/// The summary slots（v0.2 五段模板＋0eb 机械「约束／授权」槽）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummarySlots {
+    /// 0eb D2：机械「约束／授权」槽（源＝`state.constraints`；空态渲染「（无）」）。
+    pub constraints: String,
     pub purpose: String,
     pub plan: String,
     pub paths: String,
@@ -62,9 +119,10 @@ pub struct SummarySlots {
 }
 
 impl SummarySlots {
-    /// Total character count across all five slots.
+    /// Total character count across all slots.
     pub fn total_chars(&self) -> usize {
-        self.purpose.chars().count()
+        self.constraints.chars().count()
+            + self.purpose.chars().count()
             + self.plan.chars().count()
             + self.paths.chars().count()
             + self.notes.chars().count()
@@ -522,6 +580,7 @@ pub fn build_summary_marker(
          摘要 ID: {id}\n被压轮次: {rounds_dropped} 轮\n\
          摘要存档: {}\n{digest_line}\n\
          黑板会话: {}\n\
+         {constraint_label}{}\n\
          {locator_lines}\n\
          目的: {}\n\
          计划: {}\n\
@@ -533,6 +592,11 @@ pub fn build_summary_marker(
          [/前文上下文已压缩]",
         archive_path.display(),
         session_snapshot.unwrap_or("（无）"),
+        if slots.constraints.is_empty() {
+            NOTES_FACTS_EMPTY
+        } else {
+            &slots.constraints
+        },
         slots.purpose,
         slots.plan,
         slots.paths,
@@ -557,6 +621,7 @@ pub fn build_summary_marker(
             ""
         },
         ledger_line = ledger_line,
+        constraint_label = CONSTRAINT_SLOT_LABEL,
     )
 }
 
@@ -1112,6 +1177,7 @@ fn assemble_marker_text(
     archive_path: &Path,
     digest: &str,
     session: Option<&str>,
+    constraint_slot: &str,
     guard_failed: bool,
     archive_write_failed: bool,
     ledger: Option<&str>,
@@ -1139,7 +1205,8 @@ fn assemble_marker_text(
     let locator_lines = locators.render_marker_lines(archive_path, digest);
     format!(
         "{head}摘要 ID: {id}\n被压轮次: {rounds_dropped} 轮（{paren}）\n\
-         摘要存档: {}\n摘要 digest: sha256:{digest}\n黑板会话: {}\n\n\
+         摘要存档: {}\n摘要 digest: sha256:{digest}\n黑板会话: {}\n\
+         {constraint_label}{constraint_slot}\n\n\
          {locator_lines}\n\n\
          == 近窗明细（round < r_keep，已排除保留尾） ==\n{}\n\n\
          == 旧段聚合（≤{segment_cap} 条标注行） ==\n{}\n\n\
@@ -1152,6 +1219,7 @@ fn assemble_marker_text(
         blocks.c,
         blocks.d,
         blocks.e,
+        constraint_label = CONSTRAINT_SLOT_LABEL,
     )
 }
 
@@ -1164,6 +1232,8 @@ pub fn build_fold_snapshot_marker(
 ) -> FoldSnapshotOutput {
     let budget = input.budget;
     let params = crate::render_fold::FoldParams::from_env();
+    // 0eb D2（v0.3 折叠快照轨）：槽源＝黑板 state 单源，随 marker 恒在。
+    let constraint_slot = render_constraint_slot(&bb.state);
     // 各分区近窗明细（视图 cap 内文本；空分区不入块）。
     let mut kept_b: Vec<(&'static str, String)> = Vec::new();
     let mut omitted_b: Vec<(&'static str, String)> = Vec::new();
@@ -1244,6 +1314,7 @@ pub fn build_fold_snapshot_marker(
             input.archive_path,
             &"0".repeat(64),
             input.session,
+            &constraint_slot,
             input.guard_failed,
             input.archive_write_failed,
             input.ledger_note,
@@ -1331,6 +1402,7 @@ pub fn build_fold_snapshot_marker(
         input.archive_path,
         &digest,
         input.session,
+        &constraint_slot,
         input.guard_failed,
         input.archive_write_failed,
         input.ledger_note,
@@ -1361,6 +1433,7 @@ mod tests {
 
     fn slots() -> SummarySlots {
         SummarySlots {
+            constraints: "禁止改协议；保留 0eb".into(),
             purpose: "修复缓存回归".into(),
             plan: "1. 复现\n2. 定位".into(),
             paths: "src/controller.rs（12→34 行，2026-08-14T00:00:00Z）".into(),
@@ -1416,6 +1489,7 @@ mod tests {
         let notes = render_facts_notes(&bb.read());
         assert_eq!(notes.text, NOTES_FACTS_EMPTY);
         let slots = SummarySlots {
+            constraints: String::new(),
             purpose,
             plan,
             paths,
@@ -2308,5 +2382,151 @@ mod tests {
         for row in &out.failure_annex {
             assert!(out.archive.contains(row.as_str()), "annex missing: {row}");
         }
+    }
+
+    // ── 0eb（S2，2026-12-30）：压缩边界约束／授权保真测试钉 ──────────────
+
+    fn state_with_constraints(items: &[&str]) -> crate::state::StateSection {
+        crate::state::StateSection {
+            constraints: items.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn constraint_slot_renders_and_asserts_missing() {
+        let state = state_with_constraints(&["c1", "c2"]);
+        assert_eq!(render_constraint_slot(&state), "c1；c2");
+        assert_eq!(
+            render_constraint_slot(&crate::state::StateSection::default()),
+            NOTES_FACTS_EMPTY
+        );
+        assert!(constraint_slot_fidelity(&state, "x 约束／授权: c1；c2 y").is_ok());
+        let err = constraint_slot_fidelity(&state, "无槽 marker").unwrap_err();
+        assert_eq!(err.expected_items, 2);
+        assert!(!err.slot_empty);
+        assert_eq!(
+            err.summary(),
+            "constraint_slot_missing expected_items=2 slot_empty=false"
+        );
+
+        let empty = crate::state::StateSection::default();
+        assert!(constraint_slot_fidelity(&empty, "约束／授权: （无）").is_ok());
+        let err = constraint_slot_fidelity(&empty, "无槽 marker").unwrap_err();
+        assert_eq!(err.expected_items, 0);
+        assert!(err.slot_empty);
+        assert_eq!(
+            err.summary(),
+            "constraint_slot_missing expected_items=0 slot_empty=true"
+        );
+    }
+
+    #[test]
+    fn summary_marker_v02_carries_constraint_slot_nonempty_and_empty() {
+        let nonempty = SummarySlots {
+            constraints: "c1；c2".into(),
+            ..slots()
+        };
+        let marker = build_summary_marker(
+            "compaction-RUN-0EB-001",
+            &"0".repeat(64),
+            Path::new(".gsa/compaction/x.md"),
+            &nonempty,
+            1,
+            false,
+            false,
+            Some("SESSION-0EB"),
+            None,
+            test_locators(),
+        );
+        assert!(
+            marker.contains("约束／授权: c1；c2"),
+            "v0.2 nonempty slot missing: {marker}"
+        );
+
+        let empty = SummarySlots {
+            constraints: String::new(),
+            ..slots()
+        };
+        let marker = build_summary_marker(
+            "compaction-RUN-0EB-002",
+            &"0".repeat(64),
+            Path::new(".gsa/compaction/x.md"),
+            &empty,
+            1,
+            false,
+            false,
+            None,
+            None,
+            test_locators(),
+        );
+        assert!(
+            marker.contains("约束／授权: （无）"),
+            "v0.2 empty slot missing: {marker}"
+        );
+    }
+
+    #[test]
+    fn fold_snapshot_marker_carries_constraint_slot_and_preserves_state() {
+        let bb = SharedBlackboard::new();
+        bb.write().state = state_with_constraints(&["c1", "c2"]);
+        let before = bb.read().state.clone();
+        let out =
+            build_fold_snapshot_marker(&bb.read(), &fold_input(CompactionBudget::default(), 1));
+        assert!(
+            out.marker.contains("约束／授权: c1；c2"),
+            "v0.3 nonempty slot missing: {}",
+            out.marker
+        );
+        // V4：压缩边界只读 state，不损任何字段。
+        assert_eq!(bb.read().state, before);
+
+        let empty_bb = SharedBlackboard::new();
+        let out = build_fold_snapshot_marker(
+            &empty_bb.read(),
+            &fold_input(CompactionBudget::default(), 1),
+        );
+        assert!(
+            out.marker.contains("约束／授权: （无）"),
+            "v0.3 empty slot missing: {}",
+            out.marker
+        );
+    }
+
+    #[test]
+    fn fold_snapshot_constraint_slot_survives_budget_trim() {
+        let bb = SharedBlackboard::new();
+        let long_items: Vec<String> = (0..5)
+            .map(|i| format!("约束{i}{}", "长".repeat(190)))
+            .collect();
+        bb.write().state = crate::state::StateSection {
+            constraints: long_items,
+            ..Default::default()
+        };
+        {
+            let mut w = bb.write();
+            for i in 0..200u64 {
+                w.exec.results.push(crate::blackboard::ExecEntry::stamped(
+                    format!("budget-row-{i} {}", "数".repeat(80)),
+                    i + 1,
+                    orz_assurance::lif::Domain::Normal,
+                    format!("2026-12-30T00:00:{i:02}Z"),
+                ));
+            }
+        }
+        let budget = CompactionBudget::default();
+        let out = build_fold_snapshot_marker(&bb.read(), &fold_input(budget, 150));
+        assert!(
+            out.marker.chars().count() <= budget.total_chars,
+            "marker {} > budget {}",
+            out.marker.chars().count(),
+            budget.total_chars
+        );
+        let expected = format!("约束／授权: {}", render_constraint_slot(&bb.read().state));
+        assert!(
+            out.marker.contains(&expected),
+            "constraint slot trimmed away: {}",
+            out.marker
+        );
     }
 }
