@@ -148,3 +148,20 @@
 - 前批：[410](audits/410_0EA_S1_IDLE_WAKE_LOCALSET_AND_BG_TIMEOUT_2026-12-29.md)／[411](audits/411_0EA_S2_BTW_USER_NOTICE_RECEIPTS_2026-12-29.md)／[412](audits/412_0EA_S3_SWEEP_SCOPE_AND_CLOSE_ARCHIVE_CLEANUP_2026-12-29.md)／[413](audits/413_0EA_S4_FRICTION_POWERSHELL_NOTES_STATE_WRITE_POLL_HINT_2026-12-30.md)
 - 父设计：[0ac 即时结果投递设计](IMMEDIATE_RESULT_DELIVERY_AND_STREAMING_RETRIEVAL_DESIGN_2026-09-13.md)／[0dv idle 唤醒设计](IDLE_WAKE_BACKGROUND_COMPLETION_DESIGN_2026-11-19.md)
 - 契约：`runtime/result-delivered-event-payload-v0.2.schema.json`
+
+## §9 S5-2 落码对照（2026-12-30，415 批）
+
+> 落码批：[`415 批档`](audits/415_0EA_S5_2_FEEDBACK_FIRST_INFORMATION_FLOW_IMPL_2026-12-30.md)；子仓 orz `5a238c52`；计数 75 不变；零 bump 零重建零换装。
+
+| 差量 | 状态 | 落点 |
+|---|---|---|
+| D1 reminder 路 `result_delivered` | **已落码** | `LastReminderTaskIds` 一次性槽（`task_completion.rs`）→ `finalize_output` 清槽入 `ToolRunResult.completion_reminder_ids` → host 透传 → loop 在 `tool_completed` 后写 `reminder_delivered_payload`（B1_tool_result/direct，不加枚举位） |
+| D2 auto-bg 取件三件套 | **已落码** | `bash/mod.rs` auto-bg `pre_formatted`：`Task: <id>` 行＋同源 `retrieval_hint`；`types/output.rs` `pre_formatted` 分支已含不重复补 hint |
+| D3 五元组词典 | 成文（零码；全量词面重写未做，`{:.2}`→`{:.1}` 未取） | 本稿 §5 D3 |
+| D4 头槽契约 | 成文（零码） | 本稿 §5 D4 |
+| D5 心跳边界 | 成文（零码） | 本稿 §5 D5 |
+| D6 承诺句单源 | **已落码（描述句）** | `build_task_output_description`＋`terminal_command` 模板同句（`Completion is announced automatically (later tool result or idle wake); polling is optional.`） |
+| D7 idle wake 守卫 | 成文（零码，维持） | 本稿 §5 D7 |
+| D8 通道互斥优先级 | 成文（零码） | 本稿 §5 D8（reminder＞B1＞B2＞idle_wake；同一 `ReportedTaskCompletions` 账本） |
+
+**验收对照（V1–V8）**：V1① B1／V1② B2 新钉＋V1③ idle wake 既有 e2e；V2 D1 交付账钉＋`verify_result_delivered_accounting` 零违规；V3 D2 三件套钉；V4/V5 描述句与既有回执面；V6 S4 既有钉扩（5 连轮询不挂提示）；V7 枚举位不动（assurance 311 持平）；V8 每结果 1 行预算未增块。详见 [`415 批档`](audits/415_0EA_S5_2_FEEDBACK_FIRST_INFORMATION_FLOW_IMPL_2026-12-30.md) §4。
