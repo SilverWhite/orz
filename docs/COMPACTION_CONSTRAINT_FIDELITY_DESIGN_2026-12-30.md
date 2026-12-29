@@ -42,6 +42,14 @@
 - 槽行格式（四轨同位置，置于「黑板会话」行之后、既有槽位之前）：
   `约束／授权: <c1>；<c2>`
   空态：`约束／授权: （无）`——**槽行恒在**（不省略行，才可机械判）。
+- **425（P3-2）快照语义提示行**：槽行后紧随一行
+  `约束快照: 压缩时快照（此后 state_write 不刷新本行；当前约束以 state_read 为准）`
+  （常量 `CONSTRAINT_SLOT_SNAPSHOT_NOTE`，四轨同源）——槽是压缩瞬间的
+  `state.constraints` 快照；事后 `state_write` 不改既有 marker（408 §2.4 C5
+  「引用过时指令」的机械提示面）。
+- 位置脚注（425 回写；423 §4 已披露）：v0.4 分块截断 marker 历史上无「黑板
+  会话」行 ⇒ 槽行（与提示行）置于「截断记录存档」行之后、定位符行之前；
+  其余三轨在「黑板会话」行后。
 
 ### D2 落点（四轨一函数）
 
@@ -60,6 +68,9 @@
 - 断言函数：`constraint_slot_fidelity(state: &StateSection, marker: &str) -> Result<(), ConstraintSlotDefect>`：
   - `state.constraints` 空 ⇒ marker 须含 `约束／授权: （无）`；
   - 非空 ⇒ marker 须含完整槽行 `约束／授权: <joined>`（逐字）。
+  - **425（P3-1）口径收紧**：判定＝**整行等值**（`marker.lines()` 中存在一行
+    `trim_end` 后与期望槽行逐字相等）；原 `contains` 会被「槽行追加/污染」或
+    「别处恰好出现同文本」误过，已废。
 - 违反 ⇒ 记一条 `mechanical_audit_update`：`{key: "context_compressed.constraint_fidelity", round: <轮>, summary: "constraint_slot_missing expected_items=<n> slot_empty=<bool>", anomaly: "constraint_slot_missing"}`。
 - **通过路径零事件**（零噪音）；违反**不阻断压缩**（记账报警：不重试、不 panic）。
 - 不新事件类型、不动 `context_compressed` v0.2 schema——零 registry/schema 变更（v0.2 枚举位不动）。
@@ -74,6 +85,10 @@
 - 槽计入 marker 文本（增量 ≤约 1.1K 字符，≤20K 预算的 5.5%）。
 - 折叠快照的 total_chars probe 裁剪循环：槽为**必留项**（固定段，不在被裁明细之列——裁剪顺序仍先裁 B 段明细）。
 - 分块压缩/截断 marker 直接 format：槽随行，无独立帽。
+- **425（P3-3）存档同录**：四轨 archive markdown 各录槽行＋快照提示行
+  （v0.2 `## 约束／授权` 段；v0.3／v0.4 存档 bullet 行）——digest＝
+  `archive_digest(archive)` ⇒ 槽被 digest 绑定，事后仅凭存档即可核
+  「压缩时模型看到的约束」。
 
 ## §4 验收判据（V1–V7，S2 用）
 
@@ -110,3 +125,17 @@
 | D5 预算与裁切保护 | **已落码＋钉** | 槽计入 marker；v0.3 裁剪循环只裁 B 明细（槽固定段必留）；`fold_snapshot_constraint_slot_survives_budget_trim` 钉 ≤20K 且槽仍在 |
 
 **验收对照（V1–V7）**：V1 四轨非空＝v0.4 压缩 e2e＋model_face 两钉＋v0.3／v0.2 summary 钉；V2 四轨空态「（无）」＝model_face 两扩钉＋summary 两钉；V3 负探针恰一条＋通过零事件＝`constraint_fidelity_audit_negative_probe_emits_exactly_one_and_pass_path_zero`＋压缩 e2e 零事件断言；V4 state 不损＝v0.3 与 v0.2 e2e 双钉；V5 预算＝`fold_snapshot_constraint_slot_survives_budget_trim`；V6 whitelist 不回归＝既有套件全绿（本批零触碰）；V7 全量读数＝orz-loop 1006/0/4、orz-host 471/0/6、orz-tools 3075/0/6、orz-assurance 311/0＋fmt 净＋clippy 改动行零命中＋下游 check 绿。详见 [`423 批档`](audits/423_0EB_S2_IMPLEMENTATION_2026-12-30.md) §2–§3。
+
+## §8 425 处置回写（2026-12-30，425 批）
+
+> 处置批：[`425 批档`](audits/425_0EB_REVIEW_DISPOSITION_2026-12-30.md)；来源＝424 全面审查 P3×3＋P4×4。计数 74 不变。
+
+| 424 发现 | 处置（425） |
+|---|---|
+| P3-1 断言 `contains` 非整行 | `constraint_slot_fidelity` 改**整行等值**（`lines().any(trim_end == expected)`）；单测改为嵌入/前后缀/追加/旧槽前缀全拒 |
+| P3-2 槽快照时效性未标注 | 槽行后恒随 `CONSTRAINT_SLOT_SNAPSHOT_NOTE` 提示行（四轨 marker＋存档同录）；D1 成文 |
+| P3-3 四轨 archive/digest 不含槽 | 四轨 archive 均录槽行＋提示行；digest 覆盖存档 ⇒ 槽被 digest 绑定 |
+| P4-1 V5 钉空转＋轨端到端覆盖不齐 | V5 改「真触发裁切」钉（detail 5K／seg 2／total 2.8K，断言 stats 非空＋槽仍在）；补 v0.4 截断 e2e 与 v0.3 折叠轨 `run_template_compact` e2e |
+| P4-2 v0.2/v0.3 两次读 state | `run_template_compact` 开头单次 `state` 读取（`constraint_slot` 渲染一次）；v0.3 装配以 `constraint_slot: &str` 入参、v0.2 `SummarySlots.constraints` 同源、断言同快照；v0.4 两轨同型单次读取（槽进存档提前） |
+| P4-3 schema description 漂移 | `mechanical-audit-update-event-payload-v0.2.schema.json` description 补 `context_compressed.constraint_fidelity` 键／`constraint_slot_missing` anomaly 与「检索车道 session-end v0.2 写点」；枚举/结构零变更 |
+| P4-4 audit 表仅 v0.4＋`summary_id` 注释 | 四轨统一「事件唯一面」（不再写 `MechanicalAuditState` 表，同形四键 payload 直接构造）；断言事件挪到 `ContextCompressed` 之后（v0.4 压缩同）——`summary_id` seq 口径复原 |
