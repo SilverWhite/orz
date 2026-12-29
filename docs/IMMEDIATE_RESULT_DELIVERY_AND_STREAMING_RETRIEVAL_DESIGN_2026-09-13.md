@@ -234,3 +234,5 @@
 4. **回归钉子状态**：法官五族已注册、Python 镜像在位；本轮修复后 `orz-tools --lib` 2869/0/6、`orz-loop --lib` 771/0/3、`orz-assurance --lib` 226/0/0（修复详情：[`0AC_S3_FIX_REPORT_2026-09-14`](audits/0AC_S3_FIX_REPORT_2026-09-14.md)）。
 5. **0ac 状态**：**仍 open**（G3 未闭）；S3 不得按「已闭合」读（与审记 §6/§8 同口径）。
 
+> **0ea S5 差量（2026-12-30，414 批）**：反馈优先信息回流设计稿（[FEEDBACK_FIRST_INFORMATION_FLOW_DESIGN_2026-12-30.md](FEEDBACK_FIRST_INFORMATION_FLOW_DESIGN_2026-12-30.md)）确认本稿 `result_delivered` v0.2 契约位不动（D1 复用 `B1_tool_result`／`direct`，不加枚举位）；到达/交付面盘点见其 §3，缺口 G1（reminder 通道零 `result_delivered` 账）／G2（auto-bg 丢 task id＋取件 hint）。本稿语义不变。
+

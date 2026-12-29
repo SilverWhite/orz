@@ -2,6 +2,8 @@
 
 > **性质**：S1 设计定稿批（402 批；零产品码零跑批；计数 73 不变）。**来源**：[0dv 立项档](audits/0DV_IDLE_WAKE_BACKGROUND_COMPLETION_REGISTRATION_2026-10-29.md) §2 草案基线细化＋397/400 两批换装后的现状对齐。**父权威**：[0ac 即时结果投递设计](IMMEDIATE_RESULT_DELIVERY_AND_STREAMING_RETRIEVAL_DESIGN_2026-09-13.md)——本稿显式修订其 §10.3「全部带开关（默认关）」的缺省姿态（§2.4），其余 0ac 语义不变。**裁决点**：§3 三项推荐定案在案（用户未即时裁决，主代理按推荐案定稿、随批可改判；S2 执行前为最终确认窗）；一项工程参数（去抖窗）本稿已定。**S2** 落码随下一源码批；**S4** 判据 §6 随档。
 
+> **0ea S5 差量（2026-12-30，414 批）**：反馈优先信息回流设计稿（[FEEDBACK_FIRST_INFORMATION_FLOW_DESIGN_2026-12-30.md](FEEDBACK_FIRST_INFORMATION_FLOW_DESIGN_2026-12-30.md)）把 idle wake 列为「不轮询通路矩阵」M4；确认 peek-then-drain 守卫维持（D7）并指出 reminder 通道零 `result_delivered` 账（G1／D1 设计）。本稿契约不变。
+
 ## §1 现状勘定（2026-11-19 代码面复核；0.9.16 在役载体）
 
 - **run 外唤醒路径仍不存在**：`drain_completed_tasks` 全仓仍恰两处产品调用——B1＝`agent_loop.rs:5969`（全部 tool replies 后间隙，gate＝主开关 `switch_enabled()`）、B2＝`agent_loop.rs:4593`（终答候选，gate＝`m1_enabled()`＝主开关∧M1）；宿主实现 `orz-host/lib.rs:2033`，trait `orz-loop/host.rs:908`。观察者/唤醒路径零命中，立项档判定不变。
