@@ -2385,7 +2385,7 @@ impl AgentLoopController {
              替模型记账（section=temporal / rli 按需查，fires 不注入）。检索由子代理\
              执行（派发返回指针时读 internal_ret/external_ret）。写计划/笔记用 {}\
              （单条 ≤8K；清空分区 op=clear）；上下文窗口自管理（主动压缩/清零/\
-             一键清理）用 {}。当前事实用 {}/{}（goal/now/next/open/constraints；≤200 token）。",
+             一键清理）用 {}。当前事实用 {}/{}（goal/now/next/open/constraints；≤400 token）。",
             crate::blackboard::BLACKBOARD_WRITE_TOOL_NAME,
             orz_assurance::tool_names::CONTEXT_MANAGE_TOOL_NAME,
             orz_assurance::tool_names::STATE_READ_TOOL_NAME,
@@ -4351,7 +4351,7 @@ impl AgentLoopController {
         {
             tool_defs.push(ToolDef {
                 name: crate::blackboard::BLACKBOARD_WRITE_TOOL_NAME.to_string(),
- description: "Write a note to the blackboard — your ERA-SCOPED scratch board (0dx): the model partitions live only for the current conversation era; they are cleared mechanically when the conversation enters a new era (a `/checkpoint` switch or any user input without the `/btw` prefix). Content that must outlive the era belongs in workspace files (INDEX/MAP/docs) — files are the only cross-era channel, and anything you need later should carry its provenance (path/log/JSON). Within the era the board survives context folding and compaction as before (at the 500K hard truncation (T1) only the current slider window survives, so plan/notes remain recoverable via blackboard_read). `section` is \"plan\" (task plan + key intermediate conclusions), \"notes\" (free-form working notes), \"findings\" (the append-only ledger of established results & conclusions from actual work), or \"state\" (the current-facts layer, `key: value` document: goal/now/next/open/constraints; merged, ≤200 tokens, `updated` system-written). With op=clear, section may also be \"all\" (wipe the three note partitions; state is cleared explicitly with section=state). Single write is capped at 8K chars — split longer content across writes. The live watermark 【x.xM/10M】 rides every blackboard_read response header. Writes are stamped (round, domain) and journaled; cleared/replaced entries stay fully archived in the journal; mechanical partitions (edits/exec/actions/processes/temporal/session) are NOT writable.".to_string(),
+ description: "Write a note to the blackboard — your ERA-SCOPED scratch board (0dx): the model partitions live only for the current conversation era; they are cleared mechanically when the conversation enters a new era (a `/checkpoint` switch or any user input without the `/btw` prefix). Content that must outlive the era belongs in workspace files (INDEX/MAP/docs) — files are the only cross-era channel, and anything you need later should carry its provenance (path/log/JSON). Within the era the board survives context folding and compaction as before (at the 500K hard truncation (T1) only the current slider window survives, so plan/notes remain recoverable via blackboard_read). `section` is \"plan\" (task plan + key intermediate conclusions), \"notes\" (free-form working notes), \"findings\" (the append-only ledger of established results & conclusions from actual work), or \"state\" (the current-facts layer, `key: value` document: goal/now/next/open/constraints; merged, ≤400 tokens, `updated` system-written). With op=clear, section may also be \"all\" (wipe the three note partitions; state is cleared explicitly with section=state). Single write is capped at 8K chars — split longer content across writes. The live watermark 【x.xM/10M】 rides every blackboard_read response header. Writes are stamped (round, domain) and journaled; cleared/replaced entries stay fully archived in the journal; mechanical partitions (edits/exec/actions/processes/temporal/session) are NOT writable.".to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -4361,7 +4361,7 @@ impl AgentLoopController {
                             "description": "目标分区：plan = 工作计划与关键中间结论；notes = 自由工作\
                              笔记；findings = 已探明内容工作台账（已确立/已验证的发现与结论）；\
                              state = 当前事实薄层（content 用 `key: value` 行：goal/now/next/\
-                             open/constraints；合并写入、≤200 token、updated 系统写）；\
+                             open/constraints；合并写入、≤400 token、updated 系统写）；\
                              all = 上述三个笔记分区全部（**仅与 op=clear 组合合法**；\
                              state 不在 all 内，清 state 用 section=state）。",
                         },
@@ -4385,7 +4385,7 @@ impl AgentLoopController {
             });
         }
         // 0ds M1-S1（2026-10-27，366 章程 / 架构 §4.1/§11）：`state_read` /
-        // `state_write`——黑板 `state` 分区窄读/写面（6 字段、≤200 token、
+        // `state_write`——黑板 `state` 分区窄读/写面（6 字段、≤400 token、
         // 合并写入、`updated` 系统写）。与 `blackboard_read/write
         // section=state` 共用解析/校验/渲染单源；只写内存黑板 → ReadOnly
         // 类（所有策略自动放行）。无条件声明（沿 blackboard_write 形态；
@@ -4416,10 +4416,12 @@ impl AgentLoopController {
                 name: orz_assurance::tool_names::STATE_WRITE_TOOL_NAME.to_string(),
                 description: "Write/merge the blackboard `state` partition — the small, \
                      stable current-facts layer (survives folding/compaction). Provide any \
-                     of goal / now / next / open (≤3) / constraints (≤3); absent fields keep \
+                     of goal / now / next / open (≤5) / constraints (≤5); absent fields keep \
                      their previous value, empty string or `none` clears one. Total budget \
-                     ≤200 tokens (excess is rejected with a trim hint). `updated` is \
-                     system-written. Write only when the task actually changes."
+                     ≤400 tokens (excess is rejected with a per-field token breakdown). \
+                     Array items may contain semicolons (only text-form input splits on \
+                     them). `updated` is system-written. Write only when the task actually \
+                     changes."
                     .to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
@@ -4439,14 +4441,14 @@ impl AgentLoopController {
                         "open": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "maxItems": 3,
-                            "description": "未决问题（0-3 条；空数组清空）。",
+                            "maxItems": 5,
+                            "description": "未决问题（0-5 条；空数组清空）。",
                         },
                         "constraints": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "maxItems": 3,
-                            "description": "硬约束（0-3 条；空数组清空）。",
+                            "maxItems": 5,
+                            "description": "硬约束（0-5 条；空数组清空）。",
                         },
                     },
                     "additionalProperties": false,

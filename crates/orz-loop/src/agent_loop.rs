@@ -10566,8 +10566,8 @@ mod tests {
         );
         assert!(snapshot.chars().count() <= 2048, "快照 ≤2048 字符");
         assert!(
-            written.payload["estimated_tokens"].as_u64().unwrap() <= 200,
-            "设计帽：≤200 token"
+            written.payload["estimated_tokens"].as_u64().unwrap() <= crate::state::STATE_MAX_TOKENS,
+            "设计帽：≤STATE_MAX_TOKENS token"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

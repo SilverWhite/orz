@@ -241,6 +241,10 @@ pub struct OrzHost {
     /// 0bc 裁决 ②（2026-09-20）：commit 临限软提示**每 run 至多一条**的
     /// 去重位（内核通知可取多次，模型面提示只首件挂一次）。
     commit_hint_emitted: std::sync::atomic::AtomicBool,
+    /// 0ea S4（F3，2026-12-30）：轮询一次性提醒**每 run 至多一条**的去重位
+    /// ——非阻塞 get_task_output 快照返回仍在运行的任务时挂一条非阻断提
+    /// 示（完成会自动推送，无需轮询；裁决③：不机械禁轮询）。
+    poll_hint_emitted: std::sync::atomic::AtomicBool,
     /// 0di（2026-10-18，ADR-0010 §14.88）：会话级中途补充队列——ACP 会话
     /// 车道经 [`OrzHost::with_supplement_queue`] 注入（`StoredSession` 持有
     /// 同一 Arc，跨 host 每-prompt 重建存活；terminal backend/
@@ -508,6 +512,7 @@ impl OrzHost {
             dispatch_token: std::sync::atomic::AtomicU64::new(0),
             last_resource_tier: std::sync::atomic::AtomicU8::new(0),
             commit_hint_emitted: std::sync::atomic::AtomicBool::new(false),
+            poll_hint_emitted: std::sync::atomic::AtomicBool::new(false),
             supplement_queue: None,
             conversation_checkpoint: None,
             permission_mode_line: String::new(),
@@ -1194,6 +1199,34 @@ fn finish_browser_call(
 }
 
 impl OrzHost {
+    /// 0ea S4（F3，2026-12-30）：轮询一次性提醒候选（非阻断）。
+    ///
+    /// 触发：非阻塞 `get_task_output` 快照（`timeout_ms` 缺省/0）返回里仍有
+    /// `running` 任务；每 run 至多一条（`poll_hint_emitted` 去重位）。只挂
+    /// 一行软提示——「完成会自动推送，无需轮询；想等可传 timeout_ms」，
+    /// **不拦**任何调用（裁决③：不机械禁轮询）。
+    fn poll_hint_for_result(
+        &self,
+        output: &orz_tools::types::output::ToolOutput,
+    ) -> Option<String> {
+        let running = orz_tools::types::output::running_task_ids(output);
+        if running.is_empty() {
+            return None;
+        }
+        if self
+            .poll_hint_emitted
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(format!(
+            "[轮询提示] 任务 {} 仍在运行（非阻塞快照）。完成时系统会自动推送完成提醒\
+             （无需轮询）；想等可直接传 timeout_ms 阻塞等待。本提示每 run 至多一条，\
+             不阻断任何调用。",
+            running.join(", ")
+        ))
+    }
+
     /// P0-C S4 (2026-08-16): shared tool-execution core with an optional
     /// per-call timeout override (script step deadlines). `None` = the
     /// configured host budget; an override is capped at the configured
@@ -1429,6 +1462,10 @@ impl OrzHost {
         } else {
             args
         };
+        // 0ea S4（F3，2026-12-30）：`args` 随后移入工具调用——先读出
+        // 「get_task_output 是否阻塞等待态」这一位（缺省/0＝非阻塞快照＝
+        // 轮询面；正数等待臂已有 still-running 提示）。
+        let task_output_waits = orz_tools::types::output::task_output_args_wait(&args);
         let started_exec = std::sync::atomic::AtomicBool::new(false);
         // 0z S2 §4.2 item 3: the ambient spawn-sink lives exactly for this
         // dispatch — every ProcessGroup attach inside the tool writes a
@@ -1653,6 +1690,13 @@ impl OrzHost {
         drop(spawn_sink_guard);
         // 0bw③：Ok 臂收写入管控审查事实（allow/warn；block 走 Err 臂）。
         self.collect_write_control_reviews().await;
+        // 0ea S4（F3，2026-12-30）：轮询一次性提醒（非阻断）——非阻塞
+        // get_task_output 快照返回仍在运行的任务时，每 run 至多一条软提示。
+        let poll_hint = if task_output_waits {
+            None
+        } else {
+            self.poll_hint_for_result(&result.output)
+        };
         let mut tool_result = ToolResult {
             // 0aw §5 模型面：软提示附在结果头部（动作照跑；每 run 每卷一次
             // ——去重在 hint 面内完成），中文短句 ＋ 英文机械读数（0af 混排）。
@@ -1663,6 +1707,9 @@ impl OrzHost {
                     head.push(line.as_str());
                 }
                 if let Some(line) = &commit_hint {
+                    head.push(line.as_str());
+                }
+                if let Some(line) = &poll_hint {
                     head.push(line.as_str());
                 }
                 if head.is_empty() {
@@ -3970,6 +4017,47 @@ mod tests {
                 "no-bridge fail-closed must report source=fail_closed for {tool}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0ea S4（F3，2026-12-30）：轮询一次性提醒——非阻塞 get_task_output 快照
+    /// 返回 running 时每 run 至多一条非阻断软提示；完成态不挂。
+    #[tokio::test]
+    async fn poll_hint_is_one_shot_per_run_for_running_task_polls() {
+        use orz_tools::types::output::{TaskOutputOutput, TaskOutputResult, ToolOutput};
+
+        let dir = test_dir();
+        let journal = JournalRecorder::new(dir.join("j"));
+        let host = OrzHost::new(journal, &dir, WorkspaceTrust::ObservedTrusted).expect("host");
+
+        let with_status = |id: &str, status: &str| {
+            ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+                task_id: id.to_string(),
+                status: status.to_string(),
+                ..Default::default()
+            }))
+        };
+        // 完成态快照不挂（不是 running）。
+        assert!(
+            host.poll_hint_for_result(&with_status("done-1", "completed"))
+                .is_none()
+        );
+        // 首条 running 快照挂一次，文案含任务 id 与「无需轮询」指引。
+        let first = host
+            .poll_hint_for_result(&with_status("task-1", "running"))
+            .expect("first running poll must carry the one-shot hint");
+        assert!(first.contains("[轮询提示]"), "{first}");
+        assert!(first.contains("task-1"), "{first}");
+        assert!(
+            first.contains("timeout_ms") && first.contains("无需轮询"),
+            "{first}"
+        );
+        // 每 run 至多一条：第二条 running 快照不再挂。
+        assert!(
+            host.poll_hint_for_result(&with_status("task-2", "running"))
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

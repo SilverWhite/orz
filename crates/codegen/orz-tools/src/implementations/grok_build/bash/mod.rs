@@ -926,6 +926,84 @@ fn skip_heredoc_body(chars: &[char], start: usize, delimiter: &str, strip_tabs: 
     len
 }
 
+/// 0ea S4（F1，2026-12-30）：命令里出现的 POSIX heredoc 运算符定界符
+/// （`<<WORD` / `<<-WORD` / `<<'WORD'` / `<<"WORD"`，按出现序）。
+///
+/// 与 [`contains_background_operator`] 同一套引号/转义/heredoc 体跳过：
+/// 引号内与 `<<<`（here-string）不算，heredoc 体（`<<EOF` 之后到定界符
+/// 行之间）里的 `<<` 也不再当运算符。
+fn posix_heredoc_delimiters(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut found: Vec<String> = Vec::new();
+
+    while i < len {
+        let ch = chars[i];
+
+        if ch == '\\' && !in_single_quote {
+            i += 2; // skip the escaped character
+            continue;
+        }
+        if ch == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+        if ch == '\n' && !in_single_quote && !in_double_quote && !pending_heredocs.is_empty() {
+            i += 1;
+            for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                i = skip_heredoc_body(&chars, i, &delim, strip_tabs);
+            }
+            continue;
+        }
+        if ch == '<'
+            && !in_single_quote
+            && !in_double_quote
+            && i + 1 < len
+            && chars[i + 1] == '<'
+            && !(i + 2 < len && chars[i + 2] == '<')
+            && !(i > 0 && chars[i - 1] == '<')
+            && let Some((delim, strip_tabs, after)) = parse_heredoc_start(&chars, i)
+        {
+            found.push(delim.clone());
+            pending_heredocs.push((delim, strip_tabs));
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// 0ea S4（F1，2026-12-30）：Windows 无 POSIX heredoc 的 pre-dispatch 纠正。
+///
+/// `python - <<'EOF'` 在 PowerShell 下报「重定向运算符后面缺少文件规范」，
+/// 在 cmd 下同样无 heredoc 语法（课程会话 RUN-e8617982-1 seq101/102 现场）。
+/// 命中 heredoc 运算符且在**非 POSIX 语义**的 shell（PowerShell 5.1 / pwsh /
+/// cmd）下返回可执行替代文案；Git Bash / Unix（[`AmpersandSemantics::PosixBackground`]）
+/// 是 POSIX shell，heredoc 合法 → 永不命中。
+fn windows_heredoc_correction(command: &str, semantics: AmpersandSemantics) -> Option<String> {
+    if matches!(semantics, AmpersandSemantics::PosixBackground) {
+        return None;
+    }
+    let delimiter = posix_heredoc_delimiters(command).into_iter().next()?;
+    Some(format!(
+        "POSIX heredoc (`<<{delimiter}`) is not supported in this shell (PowerShell/cmd have no \
+         heredoc syntax — `<<` is a parse error there). Feed the script via a PowerShell \
+         here-string (`@' ... '@ | python -`) or write a temp `.py` file and run it \
+         (`python file.py`)."
+    ))
+}
+
 fn contains_background_operator(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let len = chars.len();
@@ -1738,6 +1816,7 @@ ${%- if not has_unix_utilities %}
 ${%- endif %}
 ${%- if is_windows %}
   - Windows PowerShell notes: `cd /d <path>` is CMD-only syntax and fails under PowerShell — use `cd <path>` (or `Set-Location -LiteralPath <path>`) (0bt③); to pass arguments to a `.ps1` script, prefer `powershell -File <script.ps1> <args>` — invoking a script via `& <script> … -- <args>` swallows a bare `--`; if non-ASCII (CJK) output looks garbled under Windows PowerShell 5.1, set `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` at the start of the command.
+  - No POSIX heredoc: `<command> <<'EOF' ... EOF` is bash-only and fails under PowerShell/cmd (`<<` is a parse error there). Feed the script via a PowerShell here-string (`@' ... '@ | python -`) or write a temp `.py` file and run it (`python file.py`).
 ${%- endif %}"#
     }
 
@@ -1762,6 +1841,10 @@ ${%- if shell_uses_semicolon %}
 ${%- endif %}
 ${%- if not has_unix_utilities %}
   - The Unix utilities `grep`, `head`, `tail`, `sed`, `awk`, and `find` are NOT available in this shell — rewrite the command instead of retrying it (0bt③, 2026-09-26): use the dedicated `grep` tool for content search and `read_file` for reads; PowerShell equivalents are `Select-String`, `Get-Content -TotalCount N` / `Select-Object -First N` (head), `Get-Content -Tail N` / `Select-Object -Last N` (tail), `Get-ChildItem -Recurse` (find), and `-replace` or Python for sed/awk.
+${%- endif %}
+${%- if is_windows %}
+  - Windows PowerShell notes: `cd /d <path>` is CMD-only syntax and fails under PowerShell — use `cd <path>` (or `Set-Location -LiteralPath <path>`) (0bt③); to pass arguments to a `.ps1` script, prefer `powershell -File <script.ps1> <args>` — invoking a script via `& <script> … -- <args>` swallows a bare `--`; if non-ASCII (CJK) output looks garbled under Windows PowerShell 5.1, set `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` at the start of the command.
+  - No POSIX heredoc: `<command> <<'EOF' ... EOF` is bash-only and fails under PowerShell/cmd (`<<` is a parse error there). Feed the script via a PowerShell here-string (`@' ... '@ | python -`) or write a temp `.py` file and run it (`python file.py`).
 ${%- endif %}"#
     }
 
@@ -2225,6 +2308,14 @@ impl xai_tool_runtime::Tool for BashTool {
                     trailing_is_syntax_error,
                 ),
             };
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+        }
+
+        // 0ea S4（F1，2026-12-30）：Windows 无 POSIX heredoc 的 pre-dispatch
+        // 纠正——PowerShell/cmd 下 `-- <<'EOF'` 是语法错误（课程会话
+        // RUN-e8617982-1 seq101/102 现场）；Git Bash / Unix 是 POSIX shell，
+        // heredoc 合法（PosixBackground 语义不拦）。
+        if let Some(message) = windows_heredoc_correction(&input.command, ampersand) {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
         }
 
@@ -6418,6 +6509,78 @@ mod tests {
             assert!(!unix.contains("'&&' is not supported"));
             assert!(pwsh.contains("are NOT available in this shell"));
             assert!(pwsh.contains("'&&' is not supported in this shell"));
+        }
+
+        /// 0ea S4（F1，2026-12-30）：Windows PowerShell notes 进 enabled 模板
+        /// （旧只在内部 auto-bg 模板），并带「无 POSIX heredoc」的替代指引；
+        /// Unix 面不渲染 Windows 专属提示。
+        #[test]
+        fn enabled_template_carries_windows_powershell_notes() {
+            let enabled = BashTool::default_description_template_enabled();
+            let pwsh = render_flags(enabled, true, false, true);
+            assert!(pwsh.contains("Windows PowerShell notes"), "{pwsh}");
+            assert!(pwsh.contains("No POSIX heredoc"), "{pwsh}");
+            assert!(pwsh.contains("here-string"), "{pwsh}");
+            assert!(pwsh.contains("@' ... '@ | python -"), "{pwsh}");
+            // Unix 不渲染 Windows 专属提示。
+            let unix = render_flags(enabled, false, true, true);
+            assert!(!unix.contains("Windows PowerShell notes"), "{unix}");
+            assert!(!unix.contains("No POSIX heredoc"), "{unix}");
+            // 内部 auto-bg 模板同样带 heredoc 提示（旧 notes 的 heredoc 缺口）。
+            let auto_bg = render_flags(
+                BashTool::default_description_template_internal_auto_bg(),
+                true,
+                false,
+                true,
+            );
+            assert!(auto_bg.contains("No POSIX heredoc"), "{auto_bg}");
+        }
+    }
+
+    // ─── 0ea S4（F1）：Windows heredoc pre-dispatch 纠正 ───
+
+    mod windows_heredoc_gate {
+        use super::*;
+
+        #[test]
+        fn heredoc_delimiters_detected_only_outside_quotes_and_here_strings() {
+            assert_eq!(
+                posix_heredoc_delimiters("python - <<'EOF'\nprint(1)\nEOF"),
+                vec!["EOF".to_string()]
+            );
+            assert_eq!(
+                posix_heredoc_delimiters("cat <<EOF > out.txt\nhi\nEOF"),
+                vec!["EOF".to_string()]
+            );
+            assert_eq!(
+                posix_heredoc_delimiters("cat <<-EOF\nhi\n\tEOF"),
+                vec!["EOF".to_string()]
+            );
+            // 引号内 / here-string（<<<）/ heredoc 体都不算。
+            assert!(posix_heredoc_delimiters("echo \"<<not\"").is_empty());
+            assert!(posix_heredoc_delimiters("python - <<< 'print(1)'").is_empty());
+            assert_eq!(
+                posix_heredoc_delimiters("cat <<EOF\nfoo <<BAR\nEOF"),
+                vec!["EOF".to_string()]
+            );
+            assert!(posix_heredoc_delimiters("python file.py").is_empty());
+        }
+
+        #[test]
+        fn correction_only_for_non_posix_shells() {
+            use AmpersandSemantics::*;
+            let cmd = "python - <<'EOF'\nprint(1)\nEOF";
+            for sem in [PowerShellCore, WindowsPowerShell, CmdSeparator] {
+                let msg = windows_heredoc_correction(cmd, sem)
+                    .unwrap_or_else(|| panic!("expected correction for {sem:?}"));
+                assert!(msg.contains("<<EOF"), "{msg}");
+                assert!(msg.contains("here-string"), "{msg}");
+                assert!(msg.contains("temp `.py` file"), "{msg}");
+            }
+            // Git Bash / Unix（PosixBackground）：heredoc 合法，不拦。
+            assert!(windows_heredoc_correction(cmd, PosixBackground).is_none());
+            // 无 heredoc 的命令在任何 shell 都不拦。
+            assert!(windows_heredoc_correction("python file.py", WindowsPowerShell).is_none());
         }
     }
 }

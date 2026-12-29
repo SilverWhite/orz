@@ -232,7 +232,7 @@ pub enum EventType {
     // write to the blackboard `state` partition — field set, goal preview,
     // content size, the mechanical token estimate, and (R-M1S1-01, 370
     // §8.2 step 4) a self-contained `state` full-text snapshot (≤2048
-    // chars; the 200-token design cap keeps it ≈400). `state` is the
+    // chars; the token design cap keeps it ≈800). `state` is the
     // session's current-facts layer; every write leaves this audit row,
     // and replaying accepted rows reconstructs the state history without
     // joining the corresponding model_output `state_write` /

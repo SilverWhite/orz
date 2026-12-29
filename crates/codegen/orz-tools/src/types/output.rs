@@ -754,7 +754,7 @@ impl WebFetchOutput {
     }
 }
 use xai_tool_types::KillTaskOutput;
-use xai_tool_types::TaskOutputOutput;
+pub use xai_tool_types::{TaskOutputOutput, TaskOutputResult};
 /// Output schema for the bash tool.
 ///
 /// The bash tool can either complete synchronously (`Bash`) or be started
@@ -823,6 +823,32 @@ pub enum ToolOutput {
     #[from(skip)]
     ImageEdit(MediaGenOutput),
 }
+
+/// 0ea S4（F3，2026-12-30）：`get_task_output` 结果里仍在 running 的任务 id
+/// （`TaskOutputOutput::Result` 或 `MultiResult`）——host 轮询一次性提醒的
+/// 触发判据。已完成/未找到等一律空。
+pub fn running_task_ids(output: &ToolOutput) -> Vec<String> {
+    match output {
+        ToolOutput::TaskOutput(TaskOutputOutput::Result(r)) if r.status == "running" => {
+            vec![r.task_id.clone()]
+        }
+        ToolOutput::TaskOutput(TaskOutputOutput::MultiResult(m)) => m
+            .results
+            .iter()
+            .filter(|r| r.status == "running")
+            .map(|r| r.task_id.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 0ea S4（F3，2026-12-30）：`get_task_output` 入参是否处于阻塞等待态
+/// （`timeout_ms` > 0）；缺省/0 是非阻塞快照（轮询面）。与工具侧
+/// `task_output_waits_from_json` 同源。
+pub fn task_output_args_wait(args: &serde_json::Value) -> bool {
+    xai_tool_types::task_output_waits_from_json(args)
+}
+
 impl ToolOutput {
     /// The mechanical decode stage observed for this tool output, if any
     /// (GAP-ENCODING-GATE). The loop journals it as
@@ -2378,6 +2404,42 @@ mod tests {
             completed.progress_signature(),
             "status change must produce a different progress signature"
         );
+    }
+
+    /// 0ea S4（F3，2026-12-30）：轮询一次性提醒的触发判据——只报 running。
+    #[test]
+    fn running_task_ids_only_reports_running() {
+        let running = ToolOutput::TaskOutput(TaskOutputOutput::Result(make_result("running", 0)));
+        assert_eq!(running_task_ids(&running), vec!["t".to_string()]);
+        let completed =
+            ToolOutput::TaskOutput(TaskOutputOutput::Result(make_result("completed", 0)));
+        assert!(running_task_ids(&completed).is_empty());
+        let multi = ToolOutput::TaskOutput(TaskOutputOutput::MultiResult(
+            xai_tool_types::MultiTaskOutputResult {
+                mode: "wait_all".into(),
+                results: vec![make_result("running", 0), make_result("completed", 0)],
+                summary: String::new(),
+            },
+        ));
+        assert_eq!(running_task_ids(&multi), vec!["t".to_string()]);
+        let text = ToolOutput::Text(TextOutput {
+            text: "x".into(),
+            consumed_completion_task_id: None,
+        });
+        assert!(running_task_ids(&text).is_empty());
+    }
+
+    /// 0ea S4（F3，2026-12-30）：`timeout_ms` 缺省/0＝非阻塞快照（轮询面）；
+    /// 正数＝阻塞等待态（等待臂已有 still-running 提示，不再挂轮询提醒）。
+    #[test]
+    fn task_output_args_wait_reads_timeout_ms() {
+        assert!(!task_output_args_wait(&serde_json::json!({})));
+        assert!(!task_output_args_wait(
+            &serde_json::json!({"timeout_ms": 0})
+        ));
+        assert!(task_output_args_wait(
+            &serde_json::json!({"timeout_ms": 30000})
+        ));
     }
     /// `raw_output_bytes` field is populated in JSON output.
     #[test]

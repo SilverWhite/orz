@@ -15,12 +15,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::tokenizer::{DeepSeekTokenizer, TokenCounter};
 
-/// state 分区 token 上限（架构 §4.1「≤ 200 token」；provider tokenizer 硬计）。
-pub const STATE_MAX_TOKENS: u64 = 200;
+/// state 分区 token 上限（provider tokenizer 硬计）。
+///
+/// 0ea S4（F2，2026-12-30）：200 → 400——200 的硬帽在真机反复拒绝
+/// （课程会话约 10 次、Desktop 2–3 次，407 档 §3 F2）；400 仍是薄层上限，
+/// 超限拒绝时回显各字段 token 便于就地裁剪。
+pub const STATE_MAX_TOKENS: u64 = 400;
 
 /// 单条 open/constraints 的字符上限（防止单条无限膨胀；总量仍由
 /// [`STATE_MAX_TOKENS`] 兜底）。
 pub const STATE_ITEM_MAX_CHARS: usize = 200;
+
+/// open/constraints 单字段的条目上限（0ea S4 F2：3 → 5——真机常见 4 条被拒）。
+pub const STATE_ITEM_MAX_COUNT: usize = 5;
 
 /// 固定字段序（渲染/日志/journ 同源）。
 pub const STATE_FIELDS: [&str; 5] = ["goal", "now", "next", "open", "constraints"];
@@ -202,6 +209,7 @@ impl StateSection {
             return Err(StateError::BudgetExceeded {
                 estimated,
                 max: STATE_MAX_TOKENS,
+                breakdown: next.field_token_breakdown(estimated)?,
             });
         }
         *self = next;
@@ -306,6 +314,43 @@ impl StateSection {
             .count_tokens(&self.render())
             .map_err(|err| StateError::TokenCount(err.to_string()))
     }
+
+    /// 0ea S4（F2，2026-12-30）：拒绝时回显的各字段 token 占用（同一
+    /// provider tokenizer）——形如 `goal 12 / now 40 / next 30 / open 88 /
+    /// constraints 150 / 表头 11`。单字段按 [`Self::render`] 的对应行计；
+    /// 「表头」= `total` − 各字段行之和（`state v1` 行 + `updated` 行）。
+    pub fn field_token_breakdown(&self, total: u64) -> Result<String, StateError> {
+        let counter = DeepSeekTokenizer::new();
+        let mut counted: u64 = 0;
+        let mut parts: Vec<String> = Vec::new();
+        let mut push = |name: &str, line: String| -> Result<(), StateError> {
+            let tokens = counter
+                .count_tokens(&line)
+                .map_err(|err| StateError::TokenCount(err.to_string()))?;
+            counted = counted.saturating_add(tokens);
+            parts.push(format!("{name} {tokens}"));
+            Ok(())
+        };
+        push(
+            "goal",
+            format!("goal: {}", self.goal.as_deref().unwrap_or("none")),
+        )?;
+        push(
+            "now",
+            format!("now: {}", self.now.as_deref().unwrap_or("none")),
+        )?;
+        push(
+            "next",
+            format!("next: {}", self.next.as_deref().unwrap_or("none")),
+        )?;
+        push("open", format!("open: {}", render_items(&self.open)))?;
+        push(
+            "constraints",
+            format!("constraints: {}", render_items(&self.constraints)),
+        )?;
+        parts.push(format!("表头 {}", total.saturating_sub(counted)));
+        Ok(parts.join(" / "))
+    }
 }
 
 fn render_items(items: &[String]) -> String {
@@ -348,10 +393,10 @@ fn normalized_items(field: &'static str, items: &[String]) -> Result<Vec<String>
         .map(|(index, item)| (index, item.trim()))
         .filter(|(_, trimmed)| !is_none_word(trimmed))
         .collect();
-    if effective.len() > 3 {
+    if effective.len() > STATE_ITEM_MAX_COUNT {
         return Err(StateError::TooManyItems {
             field,
-            max: 3,
+            max: STATE_ITEM_MAX_COUNT,
             got: effective.len(),
         });
     }
@@ -361,15 +406,9 @@ fn normalized_items(field: &'static str, items: &[String]) -> Result<Vec<String>
             return Err(StateError::EmptyItem { field, index });
         }
         reject_multiline(field, trimmed)?;
-        if trimmed.contains([';', '；']) {
-            return Err(StateError::InvalidDocument {
-                line: 0,
-                detail: format!(
-                    "`{field}` 第 {} 条不得包含分号（分号是 state 条目分隔符）",
-                    index + 1
-                ),
-            });
-        }
+        // 0ea S4（F2，2026-12-30）：数组输入不禁分号——分号只是**文本形态**
+        // 的条目分隔符（[`split_items`] 已按 `;`/`；` 切分，切出来的条目
+        // 不会含分号）；JSON 数组条目里的分号就是普通字符，原样保留。
         if trimmed.chars().count() > STATE_ITEM_MAX_CHARS {
             return Err(StateError::ItemTooLong {
                 field,
@@ -424,6 +463,9 @@ pub enum StateError {
     BudgetExceeded {
         estimated: u64,
         max: u64,
+        /// 0ea S4（F2，2026-12-30）：拒绝时回显的各字段 token 占用
+        /// （[`StateSection::field_token_breakdown`] 产出）。
+        breakdown: String,
     },
     TokenCount(String),
 }
@@ -436,7 +478,10 @@ impl std::fmt::Display for StateError {
                 "state 写入为空：至少提供 goal/now/next/open/constraints 之一"
             ),
             StateError::TooManyItems { field, max, got } => {
-                write!(f, "state {field} 条目过多（{got} > {max}）")
+                write!(
+                    f,
+                    "state {field} 条目过多（{got} > {max}）：请合并或删减到 {max} 条以内"
+                )
             }
             StateError::EmptyItem { field, index } => {
                 write!(f, "state {field} 第 {} 条为空", index + 1)
@@ -447,9 +492,14 @@ impl std::fmt::Display for StateError {
             StateError::InvalidDocument { line, detail } => {
                 write!(f, "state 文档第 {line} 行非法：{detail}")
             }
-            StateError::BudgetExceeded { estimated, max } => write!(
+            StateError::BudgetExceeded {
+                estimated,
+                max,
+                breakdown,
+            } => write!(
                 f,
-                "state 超出预算（provider tokenizer 计数 {estimated}/{max} token）：请裁剪 open/constraints 或缩短字段"
+                "state 超出预算（provider tokenizer 计数 {estimated}/{max} token）；\
+                 各字段占用：{breakdown}。请裁剪 open/constraints 或缩短字段后重写"
             ),
             StateError::TokenCount(detail) => {
                 write!(f, "state 预算计数失败（provider tokenizer）：{detail}")
@@ -610,17 +660,25 @@ mod tests {
     }
 
     /// 0ds M1 v1 (2026-10-28): hard budget is provider-tokenizer counted.
-    /// 401 repeats of a common CJK char are >200 provider tokens (chars/2
-    /// would have said 200 and accepted the old bug).
+    /// 0ea S4（F2）：上限 200 → 400；超限拒绝文案回显各字段 token。
     #[test]
     fn token_budget_uses_provider_tokenizer_and_rejects_cjk_overrun() {
-        assert_eq!(STATE_MAX_TOKENS, 200);
+        assert_eq!(STATE_MAX_TOKENS, 400);
         let mut state = StateSection::default();
         let err = state
-            .apply(&update_goal(&"一".repeat(401)), "r1@normal t".into())
+            .apply(
+                &update_goal(&"一".repeat(STATE_MAX_TOKENS as usize * 2 + 1)),
+                "r1@normal t".into(),
+            )
             .unwrap_err();
         assert!(matches!(err, StateError::BudgetExceeded { .. }), "{err:?}");
         assert!(state.is_empty(), "rejected write must not mutate state");
+        // 0ea S4（F2）：拒绝时回显各字段 token（goal/now/next/open/constraints/表头）。
+        let text = err.to_string();
+        assert!(text.contains("各字段占用"), "{text}");
+        for field in ["goal ", "now ", "next ", "open ", "constraints ", "表头 "] {
+            assert!(text.contains(field), "missing {field} in: {text}");
+        }
 
         let ok = state
             .apply(&update_goal(&"一".repeat(100)), "r1@normal t".into())
@@ -664,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn multiline_and_semicolon_items_are_rejected() {
+    fn multiline_values_rejected_and_array_semicolons_allowed() {
         let mut state = StateSection::default();
         let err = state
             .apply(
@@ -676,7 +734,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, StateError::InvalidDocument { .. }), "{err:?}");
-        let err = state
+        // 0ea S4（F2，2026-12-30）：数组输入不禁分号——分号只是文本形态的
+        // 条目分隔符（split_items 已切）；数组条目里的分号原样保留。
+        let mut state = StateSection::default();
+        state
             .apply(
                 &StateUpdate {
                     open: Some(vec!["a;b".into()]),
@@ -684,8 +745,11 @@ mod tests {
                 },
                 "r1@normal t".into(),
             )
-            .unwrap_err();
-        assert!(matches!(err, StateError::InvalidDocument { .. }), "{err:?}");
+            .unwrap();
+        assert_eq!(state.open, vec!["a;b"]);
+        // 文本形态照旧按分号切分（切出的条目不含分号）。
+        let update = StateSection::parse_document("open: a;b").unwrap();
+        assert_eq!(update.open, Some(vec!["a".into(), "b".into()]));
     }
 
     #[test]
@@ -719,10 +783,13 @@ mod tests {
         ));
     }
 
+    /// 0ea S4（F2，2026-12-30）：条目上限 3 → 5——4/5 条现在接受，
+    /// 6 条才拒（拒绝文案带合并建议）。
     #[test]
     fn too_many_items_and_empty_item_rejected() {
+        // 4 条（旧上限下会被拒）现在通过。
         let mut state = StateSection::default();
-        let err = state
+        state
             .apply(
                 &StateUpdate {
                     open: Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
@@ -730,8 +797,36 @@ mod tests {
                 },
                 "r1@normal t".into(),
             )
+            .unwrap();
+        assert_eq!(state.open.len(), 4);
+
+        // 5 条仍接受；6 条拒。
+        let mut state = StateSection::default();
+        let five: Vec<String> = (0..STATE_ITEM_MAX_COUNT).map(|i| format!("i{i}")).collect();
+        state
+            .apply(
+                &StateUpdate {
+                    open: Some(five.clone()),
+                    ..Default::default()
+                },
+                "r1@normal t".into(),
+            )
+            .unwrap();
+        assert_eq!(state.open.len(), STATE_ITEM_MAX_COUNT);
+        let over: Vec<String> = (0..=STATE_ITEM_MAX_COUNT)
+            .map(|i| format!("i{i}"))
+            .collect();
+        let err = state
+            .apply(
+                &StateUpdate {
+                    open: Some(over),
+                    ..Default::default()
+                },
+                "r1@normal t".into(),
+            )
             .unwrap_err();
         assert!(matches!(err, StateError::TooManyItems { .. }));
+        assert!(err.to_string().contains("合并或删减"), "{err}");
         let err = state
             .apply(
                 &StateUpdate {
