@@ -12,7 +12,7 @@
 | `orz-0.9.18-linux-x86_64.tar.gz` | 34,218,336 | `932dfc7936dcad73bebbaf5acd4a75ac69ff57f2fd7f9aa95dccfa3afde0b66b` |
 | `SHA256SUMS` | 193 | （随批生成，显式 LF） |
 
-> **§0.1 发行结果（补记，2026-12-30）**：（待补记）
+> **§0.1 发行结果（补记，2026-12-30）**：`gh release create v0.9.18 --repo SilverWhite/orz --latest --notes-file …` 原子附三资产**一发即成**——https://github.com/SilverWhite/orz/releases/tag/v0.9.18（draft=false／prerelease=false／immutable=true／target=main）；服务端 digest+size 与本地候选逐项一致 3/3（zip `6d1bca68…` 31,547,572／tar `932dfc79…` 34,218,336／SHA256SUMS `1a35762d…` 193 B）；下载回读 `D:\tb-eval\rel-418-readback` BYTE-IDENTICAL 3/3＋顶层 `sha256sum -c` 实跑 2/2 OK；`gh release list` 显示 v0.9.18 为 Latest。
 
 ## §1 版本 bump
 
@@ -64,7 +64,11 @@
 
 ## §7 提交、推送、tag、Release 与回读
 
-（待补记）
+- 发行提交：父仓 `0af2e86a`（README 中英＋418 批档＋TODO／BACKLOG 换头＋索引头 v4.378＋orz 指针＋manifest）；本地 tag `v0.9.18` → 发行提交（lightweight，同 v0.9.17 口径）。
+- 推送：orz `cli` remote `feat/fusion-architecture`（`51cea4ac..c10e302a`：410–417＋bump 在途）；父仓 `origin main`（`e9575dd7..0af2e86a`）＋tag `v0.9.18`。本轮宿主 Clash 7890 在听，git/gh 直连成功（非 406 的死代理形态，未剥代理）。
+- Release 创建：`gh release create v0.9.18 --repo SilverWhite/orz --latest --notes-file D:\tb-eval\rel-418-stage\release-notes.md` 随命令原子附三资产（357 路径；393 §3.1 immutable 纪律）。
+- 服务端核证＋下载回读 BYTE-IDENTICAL 3/3＋顶层 `sha256sum -c` 实跑 2/2 OK：全绿（§0.1 补记）。
+- README 最新链接 `v0.9.18` 一发即中，无需再发行修正。
 
 ## §8 边界与不做清单（本批）
 
