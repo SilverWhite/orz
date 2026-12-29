@@ -1417,20 +1417,7 @@ const ARCHIVE_INCREMENT_TOKENS: u64 = 500_000;
 /// 识别用；全文经 recall 响应的 recall_text 回输入框）。
 const RECALL_PREVIEW_CHARS: usize = 120;
 
-/// 归档票：会话关闭时若仍有 run 在进行，先把归档挂起，待该 run 收尾
-/// （sidecar 更新落盘后）再补触发——保证存档包含会话最后一段内容
-/// （B3 复审 P2-3）。0dd（2026-10-16）后 ACP 票全为 close 道——原
-/// `incremental` 里程碑旗标随 run 尾增量归档退役一并撤除。
-struct PendingArchiveTicket {
-    session_id: String,
-    base_dir: PathBuf,
-    prompt_count: u64,
-    trust_policy: crate::session::TrustPolicy,
-    /// 0cy：收尾包是否收集足迹全量快照（close 票恒 `true`＝当刻全量）。
-    include_footprint: bool,
-}
-
-/// P2-13 B3（2026-09-03，ADR-0010 §14.52 / 设计 §11.3/§12 R3）：会话关闭/
+/// P2-13 B3（2026-09-03，ADR-0010 §14.52 / 设计 §11.3/§12 R3）：会话
 /// 归档 = 对话 + 黑板 live 视图合成**单一 gzip 包**
 /// （`.gsa/archives/<session8>.json.gz`——沿用 conversations sidecar 的
 /// 8 字符前缀约定，设计 §11.3 的 `<session>` 字面按此口径执行，B3 复审
@@ -1438,8 +1425,8 @@ struct PendingArchiveTicket {
 /// 既有归档时为 remove+rename、非严格原子，B3 复审登记）；原 sidecar 保留
 /// 至 retention 清扫。成功后以专用 `ARC-` run journal 记录
 /// `session_archive` v0.2 事件（每条会话存档一次）。best-effort：失败只
-/// warn、绝不阻断会话关闭。同步文件 IO + gzip 放入 blocking 池执行，
-/// 避免阻塞 async worker。
+/// warn、绝不阻断显式归档/收卷调用方（0ea S3 后 close 不再调用本函数）。
+/// 同步文件 IO + gzip 放入 blocking 池执行，避免阻塞 async worker。
 /// 归档主实现（`incremental` = 本次是否为里程碑增量归档）。
 ///
 /// 动态上下文滑块 S1（2026-09-15，设计 §3.5）：包内改为**信封**结构——
@@ -1657,11 +1644,13 @@ fn on_demand_archives_dir(base_dir: &Path) -> PathBuf {
 // 0cy（2026-10-11）：.gsa 会话卫生——收卷（rollup）与启动侧遗留扫描（sweep）。
 //
 // 设计稿：docs/GSA_SESSION_HYGIENE_DESIGN_2026-10-11.md（D1–D8 裁决在案）。
-// 语义：新会话启动＝**唯一删改路径**——非存活、非当前的会话足迹被收卷进
-// `archives/<s8>.json.gz`（信封 v0.3，`footprint` 全量快照），活区清空；
-// 收尾侧（close/headless/on-demand）只升级包（收集足迹），不删源；共享
-// 滚动件（`ledger/current.md`、`session/terminal/*.log`）归「最近被收卷
-// 会话」（winner），winner 是当前会话（恢复场景）或无候选人时保留。
+// 语义（0ea S3／B1 收窄后）：**显式维护调用**是唯一删改路径——低层
+// `sweep_session_leftovers_with` 仍可收卷候选会话；生产启动面默认关闭
+// （`ORZ_GSA_HYGIENE=1` 显式开启）且经 `recoverable_session_keys` 保护一切
+// 带会话记录的会话，只收卷无主孤儿足迹；`session/new` 与 `close_session`
+// 均不再自动归档。收卷包仍为 `archives/<s8>.json.gz`（信封 v0.3，footprint
+// 全量快照）；共享滚动件（`ledger/current.md`、`session/terminal/*.log`）
+// 归「最近被收卷会话」（winner），winner 是当前会话或无候选人时保留。
 // ---------------------------------------------------------------------------
 
 /// 0cy：归档根——`ORZ_GSA_ARCHIVE_ROOT` 覆盖（绝对路径原样；相对路径对
@@ -1686,21 +1675,19 @@ fn resolve_archives_root(base_dir: &Path, env_value: Option<&str>) -> PathBuf {
     base_dir.join(".gsa").join("archives")
 }
 
-/// 0cy：会话卫生开关——`ORZ_GSA_HYGIENE=0|off|false` 关断启动侧扫描
-/// （逃生舱；缺省开）。测试走注入变体（`*_with`），不触 env。
+/// 0cy / 0ea S3：启动侧会话卫生扫描开关——**缺省关**；仅显式
+/// `ORZ_GSA_HYGIENE=1|on|true|yes` 才启用（B1 修正：headless 启动不再
+/// 默认扫描并归档既有会话）。测试走注入变体（`*_with`），不触 env。
 fn hygiene_enabled() -> bool {
     hygiene_enabled_from(std::env::var("ORZ_GSA_HYGIENE").ok().as_deref())
 }
 
 /// 开关解析（纯函数，env 值注入——钉子免 env 竞态）。
 fn hygiene_enabled_from(value: Option<&str>) -> bool {
-    match value {
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false"
-        ),
-        None => true,
-    }
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
 }
 
 /// 归档包读取上限（与 web 只读投影同口径：64 MiB 压缩 / 128 MiB 解压）。
@@ -2403,13 +2390,71 @@ pub struct SweepReport {
     pub errors: Vec<String>,
 }
 
+/// 0ea S3（B1）：可恢复会话保护集。任何带对话/定向/激活/状态记录或归档包
+/// 的会话都仍属于用户——即便当前没有 lease，也不得被启动侧扫描自动收卷。
+/// 只留下「只有孤儿 run/压缩足迹、没有任何会话记录」的候选。
+fn recoverable_session_keys(base_dir: &Path) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let gsa = base_dir.join(".gsa");
+    let mut keys = BTreeSet::new();
+    let mut note = |raw: &str| {
+        let s8: String = raw.chars().take(8).collect();
+        if !s8.is_empty() {
+            keys.insert(s8);
+        }
+    };
+    for dir_name in ["conversations", "orientation", "activations", "grill"] {
+        let Ok(entries) = std::fs::read_dir(gsa.join(dir_name)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if dir_name == "grill" && path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                note(stem);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(gsa.join("sessions")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".owner.json")
+                || name.ends_with(".closed")
+                || name.ends_with(".lease")
+            {
+                note(name);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(archives_root(base_dir)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = name.strip_suffix(".json.gz") {
+                note(stem);
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
 /// 0cy：启动侧遗留扫描（生产入口——env 开关与惯例信任策略）。
 pub async fn sweep_session_leftovers(
     base_dir: &Path,
     keep_session: Option<&str>,
     live_sessions: &[String],
 ) -> SweepReport {
-    sweep_session_leftovers_with(
+    sweep_session_leftovers_startup_with(
         base_dir,
         keep_session,
         live_sessions,
@@ -2419,7 +2464,25 @@ pub async fn sweep_session_leftovers(
     .await
 }
 
-/// 0cy：启动侧遗留扫描（注入变体；钉子用，不触 env）。
+/// 0ea S3（B1）：启动侧扫描的收窄入口——显式开关（默认关）＋可恢复会话
+/// 保护集。低层 [`sweep_session_leftovers_with`] 仍保留完整候选语义供显式
+/// 维护与钉子使用；生产启动面只走这一入口。
+pub(crate) async fn sweep_session_leftovers_startup_with(
+    base_dir: &Path,
+    keep_session: Option<&str>,
+    live_sessions: &[String],
+    enabled: bool,
+    trust_policy: crate::session::TrustPolicy,
+) -> SweepReport {
+    let mut protected = live_sessions.to_vec();
+    protected.extend(recoverable_session_keys(base_dir));
+    sweep_session_leftovers_with(base_dir, keep_session, &protected, enabled, trust_policy).await
+}
+
+/// 0cy：启动侧遗留扫描（低层注入变体；钉子与显式维护用，不触 env）。
+/// 注意：本函数按调用方给定 keep/live 做完整候选扫描，不含生产启动面的
+/// 可恢复会话保护——生产 `run()` 走 [`sweep_session_leftovers`] →
+/// [`sweep_session_leftovers_startup_with`]。
 pub(crate) async fn sweep_session_leftovers_with(
     base_dir: &Path,
     keep_session: Option<&str>,
@@ -3775,10 +3838,6 @@ pub struct AcpServer {
     /// within a short window, so a stale/idle cancel never poisons an
     /// unrelated later prompt (2026-08-05 review P2-1).
     pending_cancels: Arc<Mutex<HashMap<String, std::time::Instant>>>,
-    /// B3 复审 P2-3：close 时仍有 run 在进行 → 归档推迟到该 run 收尾
-    /// （run 完成路径在 persist 后消费并补触发，保证存档包含会话最后一段
-    /// 内容）。key = session id；每次 close 至多挂一张票，消费后即删。
-    pending_archives: Arc<Mutex<HashMap<String, PendingArchiveTicket>>>,
     /// Optional interactive permission transport (Phase 3 slice #12): when
     /// set, the permission manager routes interactive prompts through
     /// `PermissionHookTransport::request_permission` (the codex app-server
@@ -3995,7 +4054,6 @@ impl AcpServer {
             acaf_fail_closed: orz_loop::controller::default_acaf_fail_closed(),
             runs: Arc::new(Mutex::new(HashMap::new())),
             pending_cancels: Arc::new(Mutex::new(HashMap::new())),
-            pending_archives: Arc::new(Mutex::new(HashMap::new())),
             hub_permission: Arc::new(Mutex::new(None)),
             grill: Mutex::new(None),
             grill_episode: AtomicU32::new(0),
@@ -4132,6 +4190,11 @@ impl AcpServer {
     /// 取单源解析值后传入；旧 `retrieval_mode` 值仅作兼容映射（无 lane 语义）。
     /// The activation sidecar (enable gate + per-role activations) resumes
     /// across process restarts — 每会话的最终门值以本次传入值为准。
+    ///
+    /// 0ea S3（B1）：`session/new` **不再触发任何 0cy 收卷**（329 已裁交互
+    /// 面不收卷；S3 把 codex app-server 等其余入口一并收口）——新建会话
+    /// 不得归档兄弟会话；启动侧孤儿扫描只由 headless `run()` 的显式开关
+    /// 与显式维护调用发起。
     pub async fn handle_session_new_with_options(
         &self,
         session_id: &str,
@@ -4146,17 +4209,13 @@ impl AcpServer {
             trust_policy,
             policy,
             retrieval_enabled,
-            // Only a real session/new starts the hygiene sweep.
-            true,
             None,
         )
         .await
     }
 
-    /// 329（2026-10-21，328 §6.5 用户主权裁决）：**交互式 ACP `session/new`
-    /// 不做 0cy 收卷**——会话生命周期归用户手动；sweep 只留给启动侧遗留
-    /// 扫描（`orz-bin` run 起点）与显式维护命令。0cy 的「新对话新台账」
-    /// 语义由启动侧扫描承接，不靠一次点击新建就删掉别的会话足迹。
+    /// 329 引入的兼容入口；0ea S3 起所有 `session/new` 均不收卷，本方法
+    /// 与 [`handle_session_new_with_options`] 等价，保留以防调用面回退。
     pub async fn handle_session_new_with_options_no_sweep(
         &self,
         session_id: &str,
@@ -4165,14 +4224,12 @@ impl AcpServer {
         policy: PermissionPolicy,
         retrieval_enabled: bool,
     ) -> Result<serde_json::Value, AcpError> {
-        self.attach_session_with_options(
+        self.handle_session_new_with_options(
             session_id,
             base_dir,
             trust_policy,
             policy,
             retrieval_enabled,
-            false,
-            None,
         )
         .await
     }
@@ -4184,7 +4241,6 @@ impl AcpServer {
         trust_policy: crate::session::TrustPolicy,
         policy: PermissionPolicy,
         retrieval_enabled: bool,
-        sweep_enabled: bool,
         preacquired_lease: Option<std::fs::File>,
     ) -> Result<serde_json::Value, AcpError> {
         validate_session_id(session_id)?;
@@ -4206,34 +4262,6 @@ impl AcpServer {
         // with the same legacy s8 key from sharing/overwriting sidecars and
         // run journals. It must precede every shared-path read and sweep.
         claim_session_prefix(&base, session_id)?;
-        // 0cy（docs/GSA_SESSION_HYGIENE_DESIGN_2026-10-11.md）：新会话起点＝
-        // 空台账＋无前档足迹——非存活、非当前的会话足迹先收卷进
-        // `archives/`（先写包后删源；唯一删改路径），再装载本会话侧车。
-        if sweep_enabled {
-            let live: Vec<String> = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .keys()
-                .cloned()
-                .collect();
-            let sweep = sweep_session_leftovers_with(
-                &base,
-                Some(session_id),
-                &live,
-                hygiene_enabled(),
-                trust_policy,
-            )
-            .await;
-            if !sweep.disabled && (!sweep.swept.is_empty() || !sweep.errors.is_empty()) {
-                tracing::info!(
-                    swept = ?sweep.swept,
-                    shared_moved_to = ?sweep.shared_moved_to,
-                    errors = ?sweep.errors,
-                    "gsa session hygiene sweep"
-                );
-            }
-        }
         // GAP-INQUIRY-SPLIT: resume the orientation counter from the sidecar
         // when a previous process left one (ADR-0010 §4.2 — recovery resumes
         // counting; only an actual fire resets). A brand-new session starts
@@ -4515,7 +4543,6 @@ impl AcpServer {
             trust_policy,
             policy,
             retrieval_enabled,
-            false,
             Some(lease),
         )
         .await?;
@@ -4721,9 +4748,6 @@ impl AcpServer {
         let handle = match bootstrap {
             Ok(handle) => handle,
             Err(e) => {
-                // B3 复审 P2-3：close 若已在 run 注册后发生（归档票已挂），
-                // bootstrap 失败中止 run 时补触发存档。
-                self.take_deferred_archive(session_id);
                 // 334：active 已通知，失败路径必须补 idle（会话仍在时）。
                 self.emit_idle_if_present(session_id);
                 return Err(AcpError::Session(e));
@@ -4739,9 +4763,6 @@ impl AcpServer {
         let mut host = match self.build_host(&handle, session_id, &base_dir, policy) {
             Ok(host) => host,
             Err(e) => {
-                // B3 复审 P2-3：build_host 失败中止 run 时同样补触发
-                // deferred 存档（若 close 已发生）。
-                self.take_deferred_archive(session_id);
                 self.emit_idle_if_present(session_id);
                 return Err(e);
             }
@@ -4760,9 +4781,6 @@ impl AcpServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(session) = sessions.get_mut(session_id) else {
-                // B3 复审 P2-3：close 发生在 run 注册后、取态前——run 中止，
-                // 补触发 deferred 存档（读最近一次成功持久化的 sidecar）。
-                self.take_deferred_archive(session_id);
                 return Err(AcpError::SessionNotFound(session_id.to_string()));
             };
             session.orientation.take().unwrap_or_else(|| {
@@ -4780,7 +4798,6 @@ impl AcpServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(session) = sessions.get_mut(session_id) else {
-                self.take_deferred_archive(session_id);
                 return Err(AcpError::SessionNotFound(session_id.to_string()));
             };
             session.activation_snapshot.take().unwrap_or_else(|| {
@@ -4800,7 +4817,6 @@ impl AcpServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(session) = sessions.get_mut(session_id) else {
-                self.take_deferred_archive(session_id);
                 return Err(AcpError::SessionNotFound(session_id.to_string()));
             };
             match session.continuation.take() {
@@ -5360,8 +5376,7 @@ impl AcpServer {
         }
 
         // Every path: release the run token here (stale cancels become
-        // no-ops) — after persist, so the close-with-active-run detection in
-        // `close_session` stays accurate through the whole tail window.
+        // no-ops) — after persist so the tail window stays consistent.
         self.runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5369,16 +5384,13 @@ impl AcpServer {
         prompt_guard.disarm();
         // 334：run 收尾（成功/失败/取消）→ idle；close 已移除该行时不发。
         self.emit_idle_if_present(session_id);
-        // B3 复审 P2-3：close 在 run 进行中发生时，归档票在此消费（run 已
-        // 收尾、成功路径的 sidecar 已同步落盘；失败/取消路径不更新
-        // sidecar，存档最近一次成功内容）。会话未被 close（无票）= 无操作。
-        self.take_deferred_archive(session_id);
         // 0dd（2026-10-16 用户裁决，设计 docs/SESSION_LIFECYCLE_USER_SOVEREIGNTY_DESIGN_2026-10-16.md
         // §2/D2）：交互车道 run 尾自动归档退役（旧 DP-11④ 里程碑增量半边）——
         // run 结束零归档动作，对话生命周期控制（存档/回档/删除/新开）主权归
-        // 用户手动面；归档仅由 close 道（含推迟票）、无头里程碑（0ak）、
-        // 0cy 启动侧收卷与 on-demand 显式动作发起。此处**不得** reintroduce
-        // run 尾归档；`incremental_archive_due` 保留给无头车道。
+        // 用户手动面；0ea S3（B1）进一步撤销 close 归档票与启动侧默认收卷，
+        // 归档仅由 on-demand 显式动作（`orz archive`／Web「归档」）与无头
+        // 里程碑（0ak）发起。此处**不得** reintroduce run 尾归档；
+        // `incremental_archive_due` 保留给无头车道。
         // P1-1（2026-09-09, S2-R P2）：浏览器生命周期跨 prompt 复用——run
         // 内懒启动换入的真实句柄在 host drop 前回写会话（host 每次 prompt
         // 新建；run 前不再预存默认 unavailable 句柄，见审查处理 §2 P1-1）。
@@ -5839,7 +5851,8 @@ impl AcpServer {
     }
 
     /// 会话域收尾（close/delete 共用）：浏览器进程树、终端 actor、run 表、
-    /// 待消费取消/归档票。**不**动侧车——close 的语义是「侧车保留」。
+    /// 待消费取消。**不**动侧车——close 的语义是「侧车保留」；0ea S3 起
+    /// 也不再挂任何归档票（归档是用户显式动作）。
     fn teardown_runtime(&self, session: StoredSession, session_id: &str) {
         if let Some(browser) = session.browser.clone() {
             tokio::spawn(async move {
@@ -5852,11 +5865,6 @@ impl AcpServer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         self.pending_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id);
-        // 驱逐/关闭的会话不再补归档（close 不是 archive；设计 §6 状态表）。
-        self.pending_archives
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
@@ -6215,39 +6223,6 @@ impl AcpServer {
             self.teardown_runtime(session, session_id);
         }
         true
-    }
-
-    /// Spawn the archive task for a ticket（后台 best-effort，失败只 warn、
-    /// 不阻塞调用方）。0dd（2026-10-16）后票面恒为 close 道——归档非增量
-    /// （`incremental=false`）；里程碑旗标只存于无头车道直调参数。
-    fn spawn_archive_task(ticket: PendingArchiveTicket) {
-        tokio::spawn(async move {
-            archive_session_package(
-                &ticket.base_dir,
-                &ticket.session_id,
-                ticket.prompt_count,
-                ticket.trust_policy,
-                false,
-                ticket.include_footprint,
-                // ACP 车道 run id 自带 `RUN-{session8}-` 会话段，前缀扫描
-                // 足够；显式注入是无头车道（0ak）专用。
-                &[],
-            )
-            .await;
-        });
-    }
-
-    /// 消费 deferred 归档票并触发存档——run 收尾路径（以及注册后的早期
-    /// 失败路径）调用；无票 = 无操作。
-    fn take_deferred_archive(&self, session_id: &str) {
-        if let Some(ticket) = self
-            .pending_archives
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id)
-        {
-            Self::spawn_archive_task(ticket);
-        }
     }
 
     /// 0di（2026-10-18，ADR-0010 §14.88）：中途补充入队——运行中经 ext 方法
@@ -6677,6 +6652,11 @@ impl AcpServer {
     /// on stdin EOF — but explicit closure keeps the session table bounded
     /// for long-lived/embedded hosts (2026-08-04 review P2-4).
     /// Returns `true` if the session existed and was removed.
+    ///
+    /// 0ea S3（B1/F5）：关闭**只释放元数据与运行资源，不归档**——旧
+    /// `PendingArchiveTicket` 归档票已撤销。归档只由用户显式动作（Web
+    /// 「归档」→ `orz archive`／`archive_session_on_demand`）或既有显式
+    /// 维护调用发起；侧车原样保留（0dk §6「close 不是 archive」）。
     pub fn close_session(&self, session_id: &str) -> bool {
         let removed = {
             let mut sessions = self
@@ -6685,38 +6665,6 @@ impl AcpServer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sessions.remove(session_id)
         };
-        // 判定 close 瞬间是否仍有 run 在进行（Prompt）——必须在下面移除
-        // runs token 之前检查。
-        let run_in_flight = {
-            let runs = self
-                .runs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            matches!(runs.get(session_id), Some(RunInFlight::Prompt(_)))
-        };
-        // P2-13 B3（2026-09-03，ADR-0010 §14.52 / 设计 §11.3/§12 R3）：
-        // 会话关闭/归档 = 对话 + 黑板 live 视图合成单一 gzip 包 + 专用
-        // ARC run journal 记 `session_archive` 事件。后台 best-effort——
-        // close_session 保持同步、不等待压缩/审计完成（失败只 warn）。
-        // B3 复审 P2-3：若仍有 run 在进行，归档推迟到该 run 收尾（persist
-        // 之后 session 已不在表时补触发），保证包包含会话最后一段内容。
-        if let Some(session) = removed.as_ref() {
-            let ticket = PendingArchiveTicket {
-                session_id: session_id.to_string(),
-                base_dir: session.base_dir.clone(),
-                prompt_count: session.prompt_count,
-                trust_policy: session.trust_policy,
-                include_footprint: true,
-            };
-            if run_in_flight {
-                self.pending_archives
-                    .lock()
-                    .unwrap()
-                    .insert(session_id.to_string(), ticket);
-            } else {
-                Self::spawn_archive_task(ticket);
-            }
-        }
         // local_browser (2026-08-10): tear the browser down (process-tree
         // kill + best-effort profile-dir delete). `close_session` is sync —
         // the shutdown runs detached (best-effort; an orphaned profile dir
@@ -9815,6 +9763,14 @@ mod tests {
             serde_json::to_vec(&conversation).unwrap(),
         )
         .unwrap();
+        // 0ea S3（B1）验收：显式单会话归档只动目标会话——邻接会话侧车与
+        // 归档列表保持原样。
+        let neighbor = "7bc8ef11";
+        std::fs::write(
+            sidecar_dir.join(format!("{neighbor}.json")),
+            serde_json::to_vec(&StoredConversation::empty(neighbor, None)).unwrap(),
+        )
+        .unwrap();
 
         let report = archive_session_on_demand(&base, "6ab7dem0")
             .await
@@ -9823,6 +9779,18 @@ mod tests {
         assert!(report.contains("tokens="), "{report}");
         let gz = base.join(".gsa").join("archives").join("6ab7dem0.json.gz");
         assert!(gz.is_file());
+        assert!(
+            sidecar_dir.join(format!("{neighbor}.json")).is_file(),
+            "显式归档不得移除邻接会话侧车"
+        );
+        assert!(
+            !base
+                .join(".gsa")
+                .join("archives")
+                .join(format!("{neighbor}.json.gz"))
+                .exists(),
+            "显式单会话归档不得给邻接会话落包"
+        );
         // ARC 审计 journal（增量标记不得出现——按需归档是关闭同口径）。
         let events = std::fs::read_to_string(base.join(".gsa/runs/ARC-6ab7dem0-1/events.jsonl"))
             .expect("ARC journal");
@@ -10288,11 +10256,10 @@ mod tests {
             .await;
     }
 
-    /// 0dd N2 钉（2026-10-16，设计 §7）：close 推迟票回归——run 中关闭的
-    /// 票在 run 尾消费（B3 P2-3 语义不翻；close_session 入队半边不改），
-    /// 成功 run 后归档落盘（close 道＝含足迹、非增量）。
+    /// 0ea S3（B1/F5）钉：close 不再挂归档票——即使 run 后收尾，也只释放
+    /// 会话元数据；侧车保留，`.gsa/archives/` 零新包，run 尾无 `session_archive`。
     #[tokio::test]
-    async fn deferred_close_ticket_still_archives_at_run_tail() {
+    async fn close_session_does_not_archive_at_close_or_run_tail() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let base = test_dir();
@@ -10306,63 +10273,31 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                {
-                    let ticket = PendingArchiveTicket {
-                        session_id: "sess-n2def".to_string(),
-                        base_dir: base.clone(),
-                        prompt_count: 1,
-                        trust_policy: crate::session::TrustPolicy::Skip,
-                        include_footprint: true,
-                    };
-                    server
-                        .pending_archives
-                        .lock()
-                        .unwrap()
-                        .insert("sess-n2def".to_string(), ticket);
-                }
                 server
                     .handle_session_prompt("sess-n2def", "唯一一问")
                     .await
                     .unwrap();
+                let sidecar = base
+                    .join(".gsa")
+                    .join("conversations")
+                    .join("sess-n2d.json");
+                assert!(sidecar.is_file(), "prompt 成功必须落侧车");
+                assert!(server.close_session("sess-n2def"));
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 let pkg = base.join(".gsa").join("archives").join("sess-n2d.json.gz");
-                assert!(pkg.exists(), "推迟票必须在 run 尾消费并落包（{pkg:?}）");
-                // 279 处置批 N2 补强：批档声称 close 道恒落「含足迹包」，
-                // 原钉只验包存在——解包（照既有钉的 gzip→envelope 模式）
-                // 验 footprint 段在且非空（本测 run 目录 RUN-sess-n2d-* 在
-                // 先，足迹 runs 段确定性非空 ⇒ counts.bytes > 0）。
-                let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&pkg).unwrap());
-                let mut decoded = Vec::new();
-                std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
-                let envelope: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
-                assert_eq!(envelope["schema"], "session-archive-package-v0.3");
-                let footprint = envelope
-                    .get("footprint")
-                    .and_then(|v| v.as_object())
-                    .expect("close 道包必须含 footprint 段");
-                assert!(
-                    footprint["counts"]["bytes"].as_u64().unwrap_or(0) > 0,
-                    "footprint 必须非空（counts.bytes > 0）：{footprint:?}"
-                );
-                // close 道恒非增量：本次 run 的 session_archive journal 事件
-                // payload 不得含 `incremental` 键（该键仅 incremental=true
-                // 时写入，见 archive_raw_session_package）。
-                let arc_journal = base
-                    .join(".gsa")
-                    .join("runs")
-                    .join("ARC-sess-n2d-1")
-                    .join("events.jsonl");
-                let arc_events = std::fs::read_to_string(&arc_journal)
-                    .expect("ARC journal 必须随包落盘（票 prompt_count=1 ⇒ ARC-sess-n2d-1）");
-                let archive_event = arc_events
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                    .find(|ev| ev["event_type"] == "session_archive")
-                    .expect("session_archive 事件必须在 ARC journal");
-                assert!(
-                    archive_event["payload"].get("incremental").is_none(),
-                    "close 道恒非增量——payload 不得含 incremental 键：{archive_event}"
-                );
+                assert!(!pkg.exists(), "close 不得自动归档（{pkg:?}）");
+                assert!(sidecar.is_file(), "close 必须保留侧车（0dk §6）");
+                let arc_runs = std::fs::read_dir(base.join(".gsa").join("runs"))
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|e| {
+                                e.file_name().to_string_lossy().starts_with("ARC-sess-n2d-")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                assert_eq!(arc_runs, 0, "close 不得产生 ARC 归档 journal");
                 let _ = std::fs::remove_dir_all(&base);
             })
             .await;
@@ -10430,10 +10365,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// B3 复审 P2-3：close 时仍有 run 在进行 → 归档推迟到该 run 收尾
-    /// （run 完成路径消费票后补触发），包包含最新 sidecar；不立即落包。
+    /// 0ea S3（B1/F5）钉：run 在途时 close 也不得挂归档票——关闭后等窗，
+    /// 不得出现延迟归档包或 ARC journal；侧车保持可恢复。
     #[tokio::test]
-    async fn close_with_active_run_defers_archive_until_run_completion() {
+    async fn close_with_active_run_leaves_no_deferred_archive() {
         let base = test_dir();
         let session_id = "sess-defer-test-0001";
         let full = StoredConversation::full(
@@ -10479,6 +10414,7 @@ mod tests {
             );
 
         assert!(server.close_session(session_id));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let suffix: String = session_id.chars().take(8).collect();
         let gz_path = base
             .join(".gsa")
@@ -10486,18 +10422,14 @@ mod tests {
             .join(format!("{suffix}.json.gz"));
         assert!(
             !gz_path.exists(),
-            "archive must be deferred while a run is in flight"
+            "close 不得在 run 结束后补归档（无延迟票）: {gz_path:?}"
         );
-
-        // run 收尾路径（handle_session_prompt 尾部同款调用）消费票并补触发。
-        server.take_deferred_archive(session_id);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !gz_path.exists() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
         assert!(
-            gz_path.is_file(),
-            "deferred archive written after run completion"
+            base.join(".gsa")
+                .join("conversations")
+                .join(format!("{suffix}.json"))
+                .is_file(),
+            "close 必须保留侧车"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -12850,9 +12782,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 0cy N2：存活与当前会话不被扫；close 后再次开新会话 ⇒ 前会话被收卷。
+    /// 0ea S3（B1）＋0cy N2 改写：新会话与 close 都不自动归档；启动侧
+    /// 收窄扫描保护「有会话记录」的可恢复会话（即使无 lease）。低层显式
+    /// 维护调用仍可按原口径收卷（「显式触发」路径保留）。
     #[tokio::test]
-    async fn hygiene_sweep_keeps_live_and_then_sweeps_closed() {
+    async fn startup_sweep_protects_recoverable_sessions_and_close_does_not_archive() {
         let base = test_dir();
         let server = shadow_server();
         server
@@ -12864,7 +12798,7 @@ mod tests {
             .await
             .unwrap();
         hygiene_seed_sidecar(&base, "aaaa1111", "A 的对话");
-        // 新会话 B 注册：A 存活 ⇒ 不扫（文件原样）。
+        // 新会话 B 注册：不再触发 sweep（A 侧车原样、零归档包）。
         server
             .handle_session_new(
                 "bbbb2222",
@@ -12873,47 +12807,100 @@ mod tests {
             )
             .await
             .unwrap();
+        let sidecar = base
+            .join(".gsa")
+            .join("conversations")
+            .join("aaaa1111.json");
+        let gz = base.join(".gsa").join("archives").join("aaaa1111.json.gz");
+        assert!(sidecar.is_file());
+        assert!(!gz.exists());
+
+        // 关闭 A：不挂归档票、不落包，侧车保留。
+        assert!(server.close_session("aaaa1111"));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(sidecar.is_file(), "close 不得删除侧车");
+        assert!(!gz.exists(), "close 不得自动归档");
+
+        // 启动侧收窄扫描（enabled=true）：A 有会话记录 ⇒ 属可恢复保护集。
+        let report = sweep_session_leftovers_startup_with(
+            &base,
+            Some("cccc3333"),
+            &[],
+            true,
+            crate::session::TrustPolicy::Skip,
+        )
+        .await;
+        assert!(
+            !report.swept.iter().any(|s| s == "aaaa1111"),
+            "启动侧不得归档可恢复会话: {report:?}"
+        );
+        assert!(sidecar.is_file());
+        assert!(!gz.exists());
+
+        // 低层显式维护调用仍可收卷（唯一删改路径的显式口径）。
+        let explicit = sweep_session_leftovers_with(
+            &base,
+            Some("cccc3333"),
+            &[],
+            true,
+            crate::session::TrustPolicy::Skip,
+        )
+        .await;
+        assert!(
+            explicit.swept.iter().any(|s| s == "aaaa1111"),
+            "{explicit:?}"
+        );
+        assert!(!sidecar.exists());
+        assert!(gz.is_file());
+        let doc = read_archive_document(&base, "aaaa1111").expect("A 回卷包");
+        assert_eq!(doc["schema"], "session-archive-package-v0.3");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 0ea S3（B1）钉：启动侧收窄扫描只收卷「无任何会话记录」的孤儿足迹；
+    /// 有侧车的可恢复会话原样保留（即使 enabled=true、无 lease）。
+    #[tokio::test]
+    async fn startup_sweep_only_takes_ownerless_orphan_footprints() {
+        let base = test_dir();
+        hygiene_seed_sidecar(&base, "aaaa1111", "可恢复会话");
+        let orphan = base.join(".gsa").join("runs").join("RUN-deadbeef-0");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(
+            orphan.join("events.jsonl"),
+            "{\"event_type\":\"run_preflight\"}\n",
+        )
+        .unwrap();
+
+        let report = sweep_session_leftovers_startup_with(
+            &base,
+            None,
+            &[],
+            true,
+            crate::session::TrustPolicy::Skip,
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.swept, vec!["deadbeef".to_string()], "{report:?}");
         assert!(
             base.join(".gsa")
                 .join("conversations")
                 .join("aaaa1111.json")
-                .is_file()
+                .is_file(),
+            "可恢复会话侧车必须保留"
         );
         assert!(
             !base
                 .join(".gsa")
                 .join("archives")
                 .join("aaaa1111.json.gz")
-                .is_file()
+                .exists(),
+            "可恢复会话不得产生归档包"
         );
-        // 关闭 A ⇒ 后台归档票；等其落包，避免与随后扫描写包互撞。
-        assert!(server.close_session("aaaa1111"));
-        let gz = base.join(".gsa").join("archives").join("aaaa1111.json.gz");
-        for _ in 0..200 {
-            if gz.is_file() {
-                break;
-            }
-            tokio::task::yield_now().await;
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // 再开 C：A 已非存活 ⇒ 被收卷（活区清空，档案仍为 v0.3 包）。
-        server
-            .handle_session_new(
-                "cccc3333",
-                Some(base.clone()),
-                crate::session::TrustPolicy::Skip,
-            )
-            .await
-            .unwrap();
+        assert!(!orphan.exists(), "孤儿 run 足迹应被收卷删除");
         assert!(
-            !base
-                .join(".gsa")
-                .join("conversations")
-                .join("aaaa1111.json")
-                .is_file()
+            read_archive_document(&base, "deadbeef").is_some(),
+            "孤儿足迹应落 v0.3 包"
         );
-        let doc = read_archive_document(&base, "aaaa1111").expect("A 回卷包");
-        assert_eq!(doc["schema"], "session-archive-package-v0.3");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -12956,14 +12943,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 0cy N4：开关解析与归档根解析（纯函数——不触 env，免竞态）。
+    /// 0cy N4＋0ea S3：开关解析与归档根解析（纯函数——不触 env，免竞态）。
+    /// 0ea S3 起缺省关，仅显式真值开启。
     #[test]
     fn hygiene_env_resolution_is_pure_and_total() {
-        assert!(hygiene_enabled_from(None));
+        assert!(!hygiene_enabled_from(None), "0ea S3: default must be off");
         assert!(hygiene_enabled_from(Some("1")));
+        assert!(hygiene_enabled_from(Some("true")));
+        assert!(hygiene_enabled_from(Some(" ON ")));
+        assert!(hygiene_enabled_from(Some("yes")));
         assert!(!hygiene_enabled_from(Some("0")));
         assert!(!hygiene_enabled_from(Some(" OFF ")));
         assert!(!hygiene_enabled_from(Some("false")));
+        assert!(!hygiene_enabled_from(Some("")));
         let base = Path::new("C:/ws");
         assert_eq!(
             resolve_archives_root(base, None),

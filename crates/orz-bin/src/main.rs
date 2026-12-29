@@ -2366,10 +2366,13 @@ async fn run(
         .unwrap_or(0.0);
     let cwd = std::env::current_dir()?;
 
-    // 0cy（docs/GSA_SESSION_HYGIENE_DESIGN_2026-10-11.md）：CLI 车道的「新会话
-    // 起点」——上一条 run/会话的遗留足迹先收卷进 `archives/` 再起跑（先写包
-    // 后删源；唯一删改路径）。best-effort：扫描失败只警告，不影响 run。
-    let sweep = orz_host::acp_server::sweep_session_leftovers(&cwd, None, &[]).await;
+    // 0cy / 0ea S3（B1）：启动侧遗留扫描**缺省关闭**（仅
+    // `ORZ_GSA_HYGIENE=1|on|true|yes` 显式开启才运行）；即使开启也只收卷
+    // 「无会话侧车/状态记录、无 lease」的孤儿足迹，可恢复会话一律保护。
+    // 归档语义＝用户显式单会话动作；不得因 headless 起新 run 平白归档既有
+    // 会话。best-effort：扫描失败只警告，不影响 run。
+    let sweep =
+        orz_host::acp_server::sweep_session_leftovers(&cwd, Some(&headless_session_id), &[]).await;
     if !sweep.disabled && (!sweep.swept.is_empty() || !sweep.errors.is_empty()) {
         eprintln!(
             "gsa hygiene sweep: swept {:?}; shared→{:?}{}",

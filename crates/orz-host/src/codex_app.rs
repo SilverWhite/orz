@@ -631,6 +631,8 @@ impl CodexAppServer {
         // interrupt after unsubscribe is a no-op; the fallback TUI quits on
         // close anyway. The id is retired: re-creating it would restart
         // prompt_count at 0 and append onto the old journals (P1-2).
+        // 0ea S3（B1/F5）：close_session 只释放元数据与运行资源，不归档——
+        // 归档是用户显式动作（Web「归档」/`orz archive`）。
         self.threads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
