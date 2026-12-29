@@ -155,7 +155,7 @@
 
 | 差量 | 状态 | 落点 |
 |---|---|---|
-| D1 reminder 路 `result_delivered` | **已落码** | `LastReminderTaskIds` 一次性槽（`task_completion.rs`）→ `finalize_output` 清槽入 `ToolRunResult.completion_reminder_ids` → host 透传 → loop 在 `tool_completed` 后写 `reminder_delivered_payload`（B1_tool_result/direct，不加枚举位） |
+| D1 reminder 路 `result_delivered` | **已落码（417 处置：call-keyed 槽）** | `LastReminderTaskIds` call-keyed 一次性槽（`task_completion.rs`；0ea 417 P3-1 处置）→ `finalize_output` 按 `tool_call_id` 清槽入 `ToolRunResult.completion_reminder_ids` → host 透传 → loop 在 `tool_completed` 后写 `reminder_delivered_payload`（B1_tool_result/direct，不加枚举位） |
 | D2 auto-bg 取件三件套 | **已落码** | `bash/mod.rs` auto-bg `pre_formatted`：`Task: <id>` 行＋同源 `retrieval_hint`；`types/output.rs` `pre_formatted` 分支已含不重复补 hint |
 | D3 五元组词典 | 成文（零码；全量词面重写未做，`{:.2}`→`{:.1}` 未取） | 本稿 §5 D3 |
 | D4 头槽契约 | 成文（零码） | 本稿 §5 D4 |

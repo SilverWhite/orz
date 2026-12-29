@@ -159,6 +159,6 @@
 
 - 本档：[`407 批档`](407_0EA_SURVEY_BUGS_AND_FEEDBACK_REGISTRATION_2026-12-29.md)
 - `TODO.md`：计数行 73 → 74；开放项路由 P1 加 `0ea`；P1 条目 `0ea`。
-- `docs/BACKLOG_AND_PRIORITIES.md`：本批记录指针→407；未闭合计数 73 → 74；P1 总览加 `（0ea）`；P1 开放项清单加 `0ea`＋条目段。
+- `docs/BACKLOG_AND_PRIORITIES.md`：本批记录指针→407；未闭合计数 73 → 74；P1 总览加 `（0ea）`；P1 开放项清单加 `0ea`＋条目段（**417 批补**：独立条目段已于 417 处理批补入 `### 0ea`；416 P4-1 的缺段发现闭合）。
 - `CLI_PROJECT_INDEX.md`：索引头 v4.366 → v4.367（最近整理 2026-12-29，407 批）。
 - 关联：0dv（idle wake；B3 是它的 S2 落码缺陷）／0dx（era/`/btw`）／0dy（Web `/btw` 路由）／0dz（墙钟）／0cy（sweep）／0dk（会话生命周期）。
